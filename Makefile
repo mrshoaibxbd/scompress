@@ -32,3 +32,10 @@ test-replacement:
 	$(CC) -std=c11 -Wall -Wextra -Wformat=2 ui/replacement_test.c \
 		$$(pkg-config --cflags --libs gtk4) -o "$$test_bin"; \
 	"$$test_bin"
+
+.PHONY: test-gui
+test-gui:
+	@set -e; test_bin=$$(mktemp); trap 'rm -f "$$test_bin"' EXIT; \
+	$(CC) -std=c11 -Wall -Wextra -Wformat=2 ui/smoke_test.c \
+		$$(pkg-config --cflags --libs gtk4) -o "$$test_bin"; \
+	GSK_RENDERER=cairo "$$test_bin"

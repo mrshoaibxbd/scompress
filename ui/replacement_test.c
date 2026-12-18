@@ -78,7 +78,17 @@ static void test_worker(void) {
     static AppState state = {.total_files = 1};
     Job job = {.state = &state, .files = &path, .file_count = 1,
                .cli_path = "dist/linux-amd64/scompress", .quality = 90, .target_kb = 500};
+    gchar *cancel = g_build_filename(dir,"all",NULL);
+    put(cancel,"");
+    job.monitor = dir;
     JobResult *result = run_replace_job(&job);
+    g_assert_false(result->success);
+    g_assert_nonnull(strstr(result->text,"Cancelled"));
+    job_result_free(result);
+    g_assert_true(same_source_file(path,&before));
+    g_unlink(cancel);
+    g_free(cancel);
+    result = run_replace_job(&job);
     if (!result->success) g_error("%s", result->text);
     g_assert_cmpint(g_lstat(path, &after), ==, 0);
     g_assert_cmpuint(before.st_ino, !=, after.st_ino);

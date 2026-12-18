@@ -27,7 +27,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y \
-            build-essential pkg-config libgtk-4-dev libwebp-dev zip
+            build-essential pkg-config libgtk-4-dev libwebp-dev zip unzip xvfb xauth dbus-daemon
 
       - name: Verify formatting
         run: test -z "$(gofmt -l cmd/scompress)"
@@ -35,7 +35,7 @@ jobs:
       - name: Run Go tests
         env:
           CGO_ENABLED: "1"
-        run: go test ./cmd/scompress
+        run: go test -cover ./cmd/scompress
 
       - name: Run Go race tests
         env:
@@ -64,6 +64,12 @@ jobs:
       - name: Test replacement and recovery
         run: make test-replacement
 
+      - name: Exercise the GTK queue and comparison window
+        env:
+          GTK_A11Y: none
+          GDK_BACKEND: x11
+        run: xvfb-run -a dbus-run-session -- make test-gui
+
       - name: Verify build outputs
         run: |
           test -x dist/linux-amd64/scompress
@@ -78,6 +84,16 @@ jobs:
           ./scripts/package-release.sh "v${version}"
           unzip -t "release/scompress-${version}-linux-amd64.zip"
           tar -tzf "release/scompress-${version}-linux-amd64.tar.gz" >/dev/null
+          unpack="$(mktemp -d)"
+          unzip -q "release/scompress-${version}-linux-amd64.zip" -d "$unpack/zip"
+          mkdir "$unpack/tar"
+          tar -xzf "release/scompress-${version}-linux-amd64.tar.gz" -C "$unpack/tar"
+          diff -qr "$unpack/zip" "$unpack/tar"
+          for dir in "$unpack"/*/scompress-*; do
+            for app in install.sh uninstall.sh dist/linux-amd64/scompress dist/linux-amd64/scompress-gui; do
+              test -x "$dir/$app"
+            done
+          done
           for item in README.md USER_GUIDE.md INSTALL.txt UNINSTALL.txt install.sh uninstall.sh \
                       dist/linux-amd64/scompress dist/linux-amd64/scompress-gui LICENSE THIRD_PARTY_NOTICES.txt; do
             unzip -Z1 "release/scompress-${version}-linux-amd64.zip" | \
