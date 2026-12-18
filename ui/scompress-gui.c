@@ -13,7 +13,7 @@
 #include <limits.h>
 
 #define APP_ID "com.shoaib.scompress"
-#define APP_VERSION "2.4.3"
+#define APP_VERSION "2.5.0"
 #define MAX_FILES 512
 
 typedef struct {
@@ -43,6 +43,12 @@ typedef struct {
     GtkWidget *add_button;
     GtkWidget *clear_button;
     GtkWidget *settings_box;
+    GtkWidget *profile, *percent, *recursive, *flat, *folder_button;
+    GtkWidget *queue, *cancel_all, *cancel_file, *compare, *retry;
+    GPtrArray *items;
+    gchar *monitor;
+    guint generation;
+    gboolean replacing;
 
     /* Floating Activity Monitor Modal Widgets */
     GtkWidget *activity_modal;
@@ -66,6 +72,9 @@ typedef struct {
     gchar **files;
     guint file_count;
     gchar *cli_path;
+    guint generation, profile, percent;
+    gboolean recursive, flat;
+    gchar *monitor;
     gint target_kb;
     gint quality;
     gint format_index;
@@ -111,6 +120,8 @@ static const char *metadata_labels[] = {
     "Privacy mode — strip identifying EXIF",
     "Keep supported metadata (JPEG/PNG)",
     "Remove all metadata",
+    "ICC only · JPEG/PNG",
+    "ICC + EXIF · may include GPS",
     NULL
 };
 
@@ -187,7 +198,7 @@ static void refresh_file_list(AppState *state) {
         GtkWidget *empty_title = gtk_label_new("Drop images here or click “＋ Add Images”");
         gtk_widget_add_css_class(empty_title, "empty-title");
 
-        GtkWidget *empty_sub = gtk_label_new("Supports JPEG, PNG, WebP, and GIF (up to 512 files)");
+        GtkWidget *empty_sub = gtk_label_new("Drop images or folders · JPEG, PNG, WebP and GIF");
         gtk_widget_add_css_class(empty_sub, "dim-label");
 
         gtk_box_append(GTK_BOX(empty_box), empty_icon);
@@ -208,7 +219,7 @@ static void refresh_file_list(AppState *state) {
             gtk_widget_add_css_class(row, "file-row");
             gtk_widget_set_valign(row, GTK_ALIGN_CENTER);
 
-            GtkWidget *icon = gtk_image_new_from_icon_name("image-x-generic-symbolic");
+            GtkWidget *icon = gtk_image_new_from_icon_name(g_file_test(path,G_FILE_TEST_IS_DIR) ? "folder-symbolic" : "image-x-generic-symbolic");
             gtk_image_set_pixel_size(GTK_IMAGE(icon), 18);
             gtk_widget_add_css_class(icon, "file-icon");
 
@@ -270,7 +281,9 @@ static void refresh_file_list(AppState *state) {
 }
 
 static gboolean add_file(AppState *state, const gchar *path) {
-    if (!path || !is_supported_image(path) || !g_file_test(path, G_FILE_TEST_IS_REGULAR))
+    if (!path || g_file_test(path,G_FILE_TEST_IS_SYMLINK) ||
+        (!g_file_test(path,G_FILE_TEST_IS_DIR) &&
+         (!is_supported_image(path) || !g_file_test(path,G_FILE_TEST_IS_REGULAR))))
         return FALSE;
     gchar *canonical = g_canonicalize_filename(path, NULL);
     for (guint i = 0; i < state->files->len; i++) {
@@ -486,8 +499,6 @@ static void on_replace_toggled(GtkCheckButton *button, gpointer user_data) {
 }
 
 static void reset_app_state(AppState *state) {
-    g_ptr_array_set_size(state->files, 0);
-
     gtk_drop_down_set_selected(GTK_DROP_DOWN(state->preset_dropdown), 2); /* 500 KB */
     gtk_editable_set_text(GTK_EDITABLE(state->target_entry), "500");
     gtk_widget_set_visible(state->target_custom_box, FALSE);
@@ -509,6 +520,8 @@ static void reset_app_state(AppState *state) {
     set_status(state, NULL);
     refresh_file_list(state);
 }
+
+#include "preferences.h"
 
 static gchar *find_cli_binary(void) {
     gchar proc_path[PATH_MAX + 1];
@@ -532,6 +545,7 @@ static void job_free(gpointer data) {
     if (!job) return;
     g_strfreev(job->files);
     g_free(job->cli_path);
+    g_free(job->monitor);
     g_free(job->output_dir);
     g_free(job);
 }
@@ -694,6 +708,16 @@ static gchar **build_cli_argv(const Job *job, const gchar *input, const gchar *s
     option = g_strdup_printf("--quality=%d", job->quality);
     argv_add(args, option); g_free(option);
 
+    const gchar *profiles[] = {NULL,"maximum","balanced","smallest","lossless"};
+    if (job->profile && job->profile<G_N_ELEMENTS(profiles))
+        g_ptr_array_add(args,g_strdup_printf("--preset=%s",profiles[job->profile]));
+    if (job->percent && job->percent<100)
+        g_ptr_array_add(args,g_strdup_printf("--percent=%u",job->percent));
+    if (!input && job->monitor) {
+        g_ptr_array_add(args,g_strdup_printf("--monitor=%s",job->monitor));
+        argv_add(args,job->recursive ? "--recursive" : "--folder");
+        if (job->flat) argv_add(args,"--flat");
+    }
     if (job->format_index > 0) {
         option = g_strdup_printf("--format=%s", format_values[job->format_index]);
         argv_add(args, option); g_free(option);
@@ -711,6 +735,8 @@ static gchar **build_cli_argv(const Job *job, const gchar *input, const gchar *s
     }
     if (job->metadata_index == 1) argv_add(args, "--keep-metadata");
     if (job->metadata_index == 2) argv_add(args, "--no-metadata");
+    if (job->metadata_index == 3) argv_add(args,"--retain=icc");
+    if (job->metadata_index == 4) argv_add(args,"--retain=icc,exif");
     if (job->first_frame) argv_add(args, "--first-frame");
 
     const gchar *out = stage_dir ? stage_dir : job->output_dir;
@@ -748,311 +774,9 @@ static gboolean run_process(gchar **argv, gchar **combined_output, GError **erro
     return g_spawn_check_wait_status(wait_status, error);
 }
 
-// Linking and exchanging files change ctime. Verify all other identity and
-// content attributes across those operations and refresh ctime afterwards.
-static gboolean same_file(const struct stat *a, const struct stat *b) {
-    return S_ISREG(a->st_mode) && a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
-           a->st_mode == b->st_mode && a->st_uid == b->st_uid && a->st_gid == b->st_gid &&
-           a->st_size == b->st_size && a->st_mtim.tv_sec == b->st_mtim.tv_sec &&
-           a->st_mtim.tv_nsec == b->st_mtim.tv_nsec;
-}
-
-static gboolean same_source_file(const gchar *path, const struct stat *before) {
-    struct stat now;
-    return g_lstat(path, &now) == 0 && same_file(&now, before) &&
-           now.st_ctim.tv_sec == before->st_ctim.tv_sec &&
-           now.st_ctim.tv_nsec == before->st_ctim.tv_nsec;
-}
-
-static gchar *find_single_stage_file(const gchar *directory, GError **error) {
-    GDir *dir = g_dir_open(directory, 0, error);
-    if (!dir) return NULL;
-    const gchar *name;
-    gchar *found = NULL;
-    while ((name = g_dir_read_name(dir)) != NULL) {
-        gchar *path = g_build_filename(directory, name, NULL);
-        struct stat entry;
-        if (g_lstat(path, &entry) == 0 && S_ISREG(entry.st_mode)) {
-            if (found) {
-                g_set_error(error, G_FILE_ERROR, G_FILE_ERROR_FAILED,
-                            "More than one output appeared in the staging directory.");
-                g_free(path);
-                g_clear_pointer(&found, g_free);
-                break;
-            }
-            found = path;
-        } else {
-            g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_FAILED, "Unexpected staging entry.");
-            g_free(path);
-            g_clear_pointer(&found, g_free);
-            break;
-        }
-    }
-    g_dir_close(dir);
-    return found;
-}
-
-static void cleanup_replace_items(ReplaceItem *items, guint count, gboolean keep_backups, GString *log) {
-    for (guint i = 0; i < count; i++) {
-        ReplaceItem *item = &items[i];
-        if (item->stage_dir && !(keep_backups && item->committed)) {
-            if (item->stage_file) g_unlink(item->stage_file);
-            if (item->backup_file) g_unlink(item->backup_file);
-            if (g_rmdir(item->stage_dir) != 0)
-                g_string_append_printf(log, "  Check remaining files in %s\n", item->stage_dir);
-        }
-        g_free(item->source);
-        g_free(item->stage_dir);
-        g_free(item->stage_file);
-        g_free(item->backup_file);
-    }
-    g_free(items);
-}
-
-static gboolean prepare_backup(ReplaceItem *item) {
-    if (!same_source_file(item->source, &item->before)) return FALSE;
-    gchar *path = g_build_filename(item->stage_dir, ".original", NULL);
-    if (link(item->source, path) != 0) {
-        g_free(path);
-        return FALSE;
-    }
-    item->backup_file = path;
-    struct stat linked;
-    if (g_lstat(path, &linked) != 0 || !same_file(&linked, &item->before)) return FALSE;
-    item->before = linked;
-    return TRUE;
-}
-
-// Exchange instead of overwriting: even a change in the final check-to-rename
-// window stays recoverable inside the private staging directory.
-static gboolean exchange_files(ReplaceItem *item, gboolean rollback) {
-    const struct stat *expected = rollback ? &item->staged : &item->before;
-    if (!same_source_file(item->source, expected) ||
-        (!rollback && !same_source_file(item->stage_file, &item->staged))) {
-        errno = ESTALE;
-        return FALSE;
-    }
-    if (renameat2(AT_FDCWD, item->stage_file, AT_FDCWD, item->source, RENAME_EXCHANGE) != 0)
-        return FALSE;
-    item->committed = TRUE; // Keep both paths until verified, even on a rollback conflict.
-    struct stat moved, installed;
-    if (g_lstat(item->source, &installed) != 0 ||
-        !same_file(&installed, rollback ? &item->before : &item->staged)) {
-        errno = ESTALE;
-        return FALSE;
-    }
-    if (!rollback) item->staged = installed;
-    if (g_lstat(item->stage_file, &moved) != 0 || !same_file(&moved, expected)) {
-        errno = ESTALE;
-        return FALSE;
-    }
-    if (!rollback) item->before = moved;
-    item->committed = !rollback;
-    return TRUE;
-}
-
-static JobResult *run_replace_job(const Job *job) {
-    JobResult *result = g_new0(JobResult, 1);
-    result->processed_count = 0;
-    GString *log = g_string_new("SUMMARY REPORT (IN-PLACE REPLACEMENT)\n══════════════════════════════════════\n");
-    ReplaceItem *items = g_new0(ReplaceItem, job->file_count);
-    GError *error = NULL;
-    gboolean failed = FALSE;
-    guint staged = 0;
-    guint skipped = 0;
-
-    for (guint i = 0; i < job->file_count; i++) {
-        ReplaceItem *item = &items[i];
-        item->source = g_strdup(job->files[i]);
-        gchar *basename = g_path_get_basename(item->source);
-        gchar *headline = g_strdup_printf("Preparing image %u of %u…", i + 1, job->file_count);
-        emit_progress(job->state, i, headline, basename);
-        g_free(headline);
-        g_free(basename);
-
-        if (g_lstat(item->source, &item->before) != 0 || !S_ISREG(item->before.st_mode)) {
-            g_string_append_printf(log, "  Error     : Cannot safely replace %s (not a regular file).\n", item->source);
-            result->processed_count = i + 1;
-            emit_progress(job->state, result->processed_count, "Unable to prepare selected file", item->source);
-            failed = TRUE;
-            break;
-        }
-
-        gchar *parent = g_path_get_dirname(item->source);
-        gchar *stage_template = g_build_filename(parent, ".scompress-stage-XXXXXX", NULL);
-        if (!g_mkdtemp(stage_template)) {
-            g_string_append_printf(log, "  Error     : Could not create staging directory for %s: %s\n",
-                                   item->source, g_strerror(errno));
-            result->processed_count = i + 1;
-            emit_progress(job->state, result->processed_count, "Unable to create a staging area", item->source);
-            g_free(parent); g_free(stage_template); failed = TRUE; break;
-        }
-        item->stage_dir = stage_template;
-
-        gchar **argv = build_cli_argv(job, item->source, item->stage_dir);
-        gchar *output = NULL;
-        gboolean ok = run_process(argv, &output, &error);
-        g_strfreev(argv);
-        result->processed_count = i + 1;
-        emit_progress(job->state, result->processed_count,
-                      ok ? "Image prepared" : "Image processing failed", item->source);
-        append_formatted_cli_block(log, i + 1, job->file_count, item->source, output);
-        g_free(output);
-        if (!ok) {
-            g_string_append_printf(log, "  Error     : %s\n", error ? error->message : "Compression failed");
-            g_clear_error(&error);
-            failed = TRUE;
-            g_free(parent);
-            break;
-        }
-
-        item->stage_file = find_single_stage_file(item->stage_dir, &error);
-        if (error) {
-            g_string_append_printf(log, "  Error     : Could not inspect staged output: %s\n", error->message);
-            g_clear_error(&error);
-            failed = TRUE;
-            g_free(parent);
-            break;
-        }
-        if (!item->stage_file) {
-            skipped++;
-            g_string_append(log, "  Note      : Already within target size; original left unchanged.\n");
-            g_rmdir(item->stage_dir);
-            g_clear_pointer(&item->stage_dir, g_free);
-            g_free(parent);
-            continue;
-        }
-        if (g_chmod(item->stage_file, item->before.st_mode & 0777) != 0 ||
-            g_lstat(item->stage_file, &item->staged) != 0) {
-            g_string_append_printf(log, "  Error     : Could not preserve file permissions: %s\n", g_strerror(errno));
-            failed = TRUE;
-            g_free(parent);
-            break;
-        }
-        item->has_output = TRUE;
-        staged++;
-        g_free(parent);
-    }
-
-    if (!failed) {
-        emit_progress(job->state, result->processed_count, "Verifying original files…", "Checking that selected files have not changed");
-        for (guint i = 0; i < job->file_count; i++) {
-            if (!same_source_file(items[i].source, &items[i].before)) {
-                g_string_append_printf(log, "  Error     : Source changed during compression; aborted: %s\n", items[i].source);
-                failed = TRUE;
-                break;
-            }
-        }
-    }
-
-    if (!failed && staged > 0) {
-        for (guint i = 0; i < job->file_count; i++) {
-            if (!items[i].has_output) continue;
-            if (!prepare_backup(&items[i])) {
-                g_string_append_printf(log, "  Error     : Could not safely back up %s\n", items[i].source);
-                failed = TRUE;
-                break;
-            }
-        }
-    }
-
-    if (!failed && staged > 0) {
-        emit_progress(job->state, result->processed_count, "Applying replacements…", "Committing the verified output files");
-        for (guint i = 0; i < job->file_count; i++) {
-            if (!items[i].has_output) continue;
-            if (!exchange_files(&items[i], FALSE)) {
-                g_string_append_printf(log, "  Error     : Replacement failed for %s: %s\n",
-                                       items[i].source, g_strerror(errno));
-                failed = TRUE;
-                break;
-            }
-        }
-    }
-
-    // An editor may still have the old inode open while later files are processed.
-    for (guint i = 0; !failed && i < job->file_count; i++) {
-        if (items[i].committed && (!same_source_file(items[i].stage_file, &items[i].before) ||
-                                   !same_source_file(items[i].source, &items[i].staged))) {
-            g_string_append_printf(log, "  Error     : File changed during replacement: %s\n", items[i].source);
-            failed = TRUE;
-        }
-    }
-
-    if (failed) {
-        gboolean rollback_ok = TRUE;
-        for (gint i = (gint)job->file_count - 1; i >= 0; i--) {
-            if (items[i].committed && !exchange_files(&items[i], TRUE)) {
-                rollback_ok = FALSE;
-                g_string_append_printf(log, "  ALERT     : Check %s and recovery files in %s (backup %s)\n",
-                                       items[i].source, items[i].stage_dir, items[i].backup_file);
-            }
-        }
-        if (rollback_ok) g_string_append(log, "  Safety    : No replacements remain.\n");
-        result->success = FALSE;
-        cleanup_replace_items(items, job->file_count, !rollback_ok, log);
-        result->text = g_string_free(log, FALSE);
-        return result;
-    }
-
-    g_string_append_printf(log, "──────────────────────────────────────\n"
-                                "  Result    : %u replaced · %u unchanged",
-                           staged, skipped);
-    result->success = TRUE;
-    cleanup_replace_items(items, job->file_count, FALSE, log);
-    result->text = g_string_free(log, FALSE);
-    return result;
-}
-
-static JobResult *run_standard_job(const Job *job) {
-    JobResult *result = g_new0(JobResult, 1);
-    result->processed_count = 0;
-    GString *log = g_string_new("COMPRESSION SUMMARY\n══════════════════════════════════════\n");
-    gboolean all_ok = TRUE;
-    guint succeeded = 0;
-
-    for (guint i = 0; i < job->file_count; i++) {
-        gchar *basename = g_path_get_basename(job->files[i]);
-        gchar *headline = job->file_count == 1
-            ? g_strdup("Compressing image…")
-            : g_strdup_printf("Compressing image %u of %u…", i + 1, job->file_count);
-        emit_progress(job->state, i, headline, basename);
-        g_free(headline);
-
-        gchar **argv = build_cli_argv(job, job->files[i], NULL);
-        gchar *output = NULL;
-        GError *error = NULL;
-        gboolean ok = run_process(argv, &output, &error);
-        g_strfreev(argv);
-        result->processed_count = i + 1;
-        gchar *completed_headline = g_strdup_printf("Processed image %u of %u", i + 1, job->file_count);
-        emit_progress(job->state, result->processed_count, completed_headline, basename);
-        g_free(completed_headline);
-
-        append_formatted_cli_block(log, i + 1, job->file_count, job->files[i], output);
-        if (error) {
-            g_string_append_printf(log, "  Error     : %s\n", error->message);
-            g_clear_error(&error);
-        }
-        g_free(output);
-
-        if (ok) succeeded++;
-        else all_ok = FALSE;
-
-        g_free(basename);
-    }
-
-    if (job->file_count > 1) {
-        g_string_append_printf(log, "──────────────────────────────────────\n"
-                                    "  Total     : %u of %u images compressed successfully",
-                               succeeded, job->file_count);
-    } else if (log->len > 0 && log->str[log->len - 1] == '\n') {
-        g_string_truncate(log, log->len - 1);
-    }
-
-    result->success = all_ok;
-    result->text = g_string_free(log, FALSE);
-    return result;
-}
+#include "replacement.h"
+#include "queue.h"
+#include "comparison.h"
 
 static void compression_worker(GTask *task, gpointer source_object,
                                gpointer task_data, GCancellable *cancellable) {
@@ -1070,6 +794,7 @@ static void compression_worker(GTask *task, gpointer source_object,
 static void set_controls_sensitive(AppState *state, gboolean sensitive) {
     gtk_widget_set_sensitive(state->settings_box, sensitive);
     gtk_widget_set_sensitive(state->add_button, sensitive);
+    gtk_widget_set_sensitive(state->folder_button,sensitive);
     gtk_widget_set_sensitive(state->clear_button, state->files->len > 0 && sensitive);
     gtk_widget_set_sensitive(state->run_button, sensitive && state->files->len > 0);
     gtk_widget_set_sensitive(state->file_list, sensitive);
@@ -1079,8 +804,7 @@ static void on_activity_modal_close_clicked(GtkButton *button, gpointer user_dat
     (void)button;
     AppState *state = user_data;
     if (state->busy) return;
-    if (state->activity_modal)
-        gtk_window_destroy(GTK_WINDOW(state->activity_modal));
+    if (state->activity_modal) gtk_window_close(GTK_WINDOW(state->activity_modal));
 }
 
 static gboolean on_activity_modal_close_request(GtkWindow *window, gpointer user_data) {
@@ -1088,7 +812,9 @@ static gboolean on_activity_modal_close_request(GtkWindow *window, gpointer user
     AppState *state = user_data;
     if (state->busy) return TRUE;
     state->activity_modal = NULL;
-    reset_app_state(state);
+    g_ptr_array_set_size(state->items,0);
+    g_ptr_array_set_size(state->files,0);
+    refresh_file_list(state);
     return FALSE;
 }
 
@@ -1101,9 +827,9 @@ static void show_activity_modal(AppState *state, guint total_files) {
     gtk_window_set_title(GTK_WINDOW(modal), "Activity Monitor");
     gtk_window_set_transient_for(GTK_WINDOW(modal), GTK_WINDOW(state->window));
     gtk_window_set_modal(GTK_WINDOW(modal), TRUE);
-    gtk_window_set_resizable(GTK_WINDOW(modal), FALSE);
-    /* Compact 500x330 modal height to eliminate blank bottom space */
-    gtk_window_set_default_size(GTK_WINDOW(modal), 500, 330);
+    gtk_window_set_resizable(GTK_WINDOW(modal), TRUE);
+
+    gtk_window_set_default_size(GTK_WINDOW(modal), 640, 460);
     gtk_widget_set_size_request(modal, 500, 330);
     g_signal_connect(modal, "close-request", G_CALLBACK(on_activity_modal_close_request), state);
 
@@ -1189,17 +915,34 @@ static void show_activity_modal(AppState *state, guint total_files) {
 
     /* Modal Action Bar */
     GtkWidget *action_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 10);
-    GtkWidget *hint = gtk_label_new("Closing this monitor will reset the workspace.");
-    gtk_widget_add_css_class(hint, "dim-label");
-    gtk_widget_set_hexpand(hint, TRUE);
-    gtk_label_set_xalign(GTK_LABEL(hint), 0.0f);
-
+    GtkStringList *model = gtk_string_list_new(NULL);
+    state->queue = gtk_drop_down_new(G_LIST_MODEL(model),NULL);
+    gtk_accessible_update_property(GTK_ACCESSIBLE(state->queue),GTK_ACCESSIBLE_PROPERTY_LABEL,"Batch file",-1);
+    gtk_drop_down_set_enable_search(GTK_DROP_DOWN(state->queue),TRUE);
+    gtk_widget_set_tooltip_text(state->queue,"Choose a file to cancel or compare");
+    gtk_widget_set_visible(state->queue,!state->replacing);
+    gtk_box_append(GTK_BOX(box),state->queue);
+    state->cancel_all = gtk_button_new_with_mnemonic("Cancel _all");
+    state->cancel_file = gtk_button_new_with_mnemonic("Cancel _file");
+    state->compare = gtk_button_new_with_mnemonic("_Compare");
+    state->retry = gtk_button_new_with_mnemonic("_Retry failed");
+    g_signal_connect(state->cancel_all,"clicked",G_CALLBACK(cancel_requested),state);
+    g_signal_connect(state->cancel_file,"clicked",G_CALLBACK(cancel_requested),state);
+    g_signal_connect(state->compare,"clicked",G_CALLBACK(compare_selected),state);
+    g_signal_connect(state->retry,"clicked",G_CALLBACK(retry_failed),state);
+    gtk_widget_set_visible(state->compare,FALSE);
+    gtk_widget_set_visible(state->retry,FALSE);
+    gtk_widget_set_visible(state->cancel_file,!state->replacing);
+    gtk_box_append(GTK_BOX(action_box),state->cancel_file);
+    gtk_box_append(GTK_BOX(action_box),state->cancel_all);
+    gtk_box_append(GTK_BOX(action_box),state->compare);
+    gtk_box_append(GTK_BOX(action_box),state->retry);
     state->modal_close_btn = gtk_button_new_with_label("Done");
     gtk_widget_add_css_class(state->modal_close_btn, "suggested-action");
     gtk_widget_set_sensitive(state->modal_close_btn, FALSE);
     g_signal_connect(state->modal_close_btn, "clicked", G_CALLBACK(on_activity_modal_close_clicked), state);
 
-    gtk_box_append(GTK_BOX(action_box), hint);
+
     gtk_box_append(GTK_BOX(action_box), state->modal_close_btn);
     gtk_box_append(GTK_BOX(box), action_box);
 
@@ -1212,6 +955,15 @@ static void compression_complete(GObject *source_object, GAsyncResult *async_res
     GError *error = NULL;
     JobResult *result = g_task_propagate_pointer(G_TASK(async_result), &error);
     state->busy = FALSE;
+    clear_monitor(state);
+    gtk_widget_set_visible(state->cancel_all,FALSE);
+    gtk_widget_set_visible(state->cancel_file,FALSE);
+    for (guint i=0;i<state->items->len;i++) {
+        gchar **row = g_ptr_array_index(state->items,i);
+        if (!row) continue;
+        if (g_str_equal(row[1],"failed")) gtk_widget_set_visible(state->retry,TRUE);
+        if (g_str_equal(row[1],"compressed")) gtk_widget_set_visible(state->compare,TRUE);
+    }
     set_controls_sensitive(state, TRUE);
 
     if (state->activity_modal) {
@@ -1272,12 +1024,24 @@ static gboolean parse_positive_entry(GtkWidget *entry, gint *value) {
 }
 
 static void launch_job(AppState *state, Job *job) {
+    state->monitor = g_dir_make_tmp("scompress-XXXXXX",NULL);
+    if (!state->monitor) {
+        set_status(state,"Unable to create a private queue directory.");
+        job_free(job);
+        return;
+    }
+    state->replacing = job->replace_original;
+    job->monitor = g_strdup(state->monitor);
+    job->generation = ++state->generation;
+    g_ptr_array_set_size(state->items,0);
+    save_preferences(state);
     state->busy = TRUE;
     set_controls_sensitive(state, FALSE);
     set_status(state, NULL);
     show_activity_modal(state, job->file_count);
 
     GTask *task = g_task_new(NULL, NULL, compression_complete, state);
+    g_task_set_priority(task,G_PRIORITY_LOW);
     g_task_set_task_data(task, job, job_free);
     g_task_run_in_thread(task, compression_worker);
     g_object_unref(task);
@@ -1311,6 +1075,10 @@ static void on_start_compression(GtkButton *button, gpointer user_data) {
     for (guint i = 0; i < job->file_count; i++)
         job->files[i] = g_strdup(g_ptr_array_index(state->files, i));
     job->cli_path = g_strdup(state->cli_path);
+    job->profile = gtk_drop_down_get_selected(GTK_DROP_DOWN(state->profile));
+    job->percent = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(state->percent));
+    job->flat = gtk_check_button_get_active(GTK_CHECK_BUTTON(state->flat));
+    job->recursive = gtk_check_button_get_active(GTK_CHECK_BUTTON(state->recursive));
     job->quality = (gint)gtk_range_get_value(GTK_RANGE(state->quality_scale));
     job->format_index = (gint)gtk_drop_down_get_selected(GTK_DROP_DOWN(state->format_dropdown));
     job->metadata_index = (gint)gtk_drop_down_get_selected(GTK_DROP_DOWN(state->metadata_dropdown));
@@ -1342,6 +1110,21 @@ static void on_start_compression(GtkButton *button, gpointer user_data) {
         }
     }
 
+    if (job->profile == 4 && (job->percent<100 || job->max_width || job->max_height ||
+                              job->format_index==2 || job->format_index==4)) {
+        set_status(state,"Lossless requires PNG or WebP output, 100% scale and no resizing.");
+        job_free(job);
+        return;
+    }
+    if (job->replace_original) {
+        for (guint i=0;i<job->file_count;i++) {
+            if (g_file_test(job->files[i],G_FILE_TEST_IS_DIR)) {
+                set_status(state,"Choose individual files to replace originals. Folder jobs always create copies.");
+                job_free(job);
+                return;
+            }
+        }
+    }
     if (job->replace_original && job->format_index != 0) {
         set_status(state, "Keep Default format when replacing original files.");
         job_free(job);
@@ -1374,6 +1157,7 @@ static void on_start_compression(GtkButton *button, gpointer user_data) {
             return;
         }
         for (guint i = 0; i < job->file_count; i++) {
+            if (g_file_test(job->files[i],G_FILE_TEST_IS_DIR)) continue;
             const gchar *ext = strrchr(job->files[i], '.');
             gchar *lower = ext ? g_ascii_strdown(ext + 1, -1) : g_strdup("");
             gboolean supported = g_str_equal(lower, "jpg") || g_str_equal(lower, "jpeg") || g_str_equal(lower, "png");
@@ -1468,11 +1252,11 @@ static void activate(GtkApplication *application, gpointer user_data) {
         ".monitor-card { background: alpha(#6366f1, 0.08); border: 1px solid alpha(#6366f1, 0.22); border-radius: 12px; padding: 12px 16px; }"
         ".progress-readout { font-size: 18px; font-weight: 800; color: #6366f1; min-width: 58px; font-variant-numeric: tabular-nums; }"
         ".status-badge-ok { background: alpha(#10b981, 0.18); color: #10b981; border-radius: 99px; min-width: 26px; min-height: 26px; font-weight: 800; font-size: 14px; }"
-        ".status-badge-warn { background: alpha(#f59e0b, 0.20); color: #fbbf24; border-radius: 99px; min-width: 26px; min-height: 26px; font-weight: 800; font-size: 14px; }"
+        ".status-badge-warn { background: alpha(#f59e0b, 0.20); color: @theme_fg_color; border-radius: 99px; min-width: 26px; min-height: 26px; font-weight: 800; font-size: 14px; }"
         ".section-title { font-size: 13.5px; font-weight: 700; letter-spacing: -0.1px; }"
         ".field-label { font-size: 13px; font-weight: 600; color: alpha(@theme_fg_color, 0.88); }"
-        ".dim-label { color: @insensitive_fg_color; font-size: 11.5px; }"
-        ".toast-banner { background: alpha(#f59e0b, 0.12); color: #fbbf24; border: 1px solid alpha(#f59e0b, 0.28); border-radius: 9px; padding: 6px 12px; font-size: 12px; font-weight: 600; }"
+        ".dim-label { opacity: 1; color: alpha(@theme_fg_color, 0.78); font-size: 11.5px; }"
+        ".toast-banner { background: alpha(#f59e0b, 0.12); color: @theme_fg_color; border: 1px solid alpha(#f59e0b, 0.28); border-radius: 9px; padding: 6px 12px; font-size: 12px; font-weight: 600; }"
         ".list-scroll { border: 1.5px dashed alpha(@theme_fg_color, 0.16); border-radius: 11px; background: alpha(@theme_bg_color, 0.55); transition: all 150ms ease; }"
         ".list-scroll.drop-active { border-color: #6366f1; background: alpha(#6366f1, 0.08); }"
         "listbox { background: transparent; }"
@@ -1490,9 +1274,9 @@ static void activate(GtkApplication *application, gpointer user_data) {
         ".caution-icon { color: alpha(@theme_fg_color, 0.65); transition: opacity 150ms ease; }"
         ".caution-icon:hover { color: #6366f1; }"
         "expander > title { font-weight: 700; font-size: 13px; padding: 2px 0; }"
-        ".log-frame { border-radius: 10px; border: 1px solid alpha(@theme_fg_color, 0.12); background: #0f172a; }"
-        "textview { font-family: monospace; font-size: 11.5px; background: #0f172a; color: #e2e8f0; padding: 10px; }"
-        "textview text { background: #0f172a; color: #e2e8f0; }"
+        ".log-frame { border-radius: 10px; border: 1px solid alpha(@theme_fg_color, 0.12); background: @theme_base_color; }"
+        "textview { font-family: monospace; font-size: 11.5px; background: @theme_base_color; color: @theme_text_color; padding: 10px; }"
+        "textview text { background: @theme_base_color; color: @theme_text_color; }"
         ".footer-bar { background: @theme_bg_color; border-top: none; box-shadow: none; }"
         ".run-btn { border-radius: 10px; padding: 9px 26px; font-weight: 700; font-size: 13.5px; }"
         "button { border-radius: 9px; padding: 6px 12px; font-weight: 600; }"
@@ -1508,10 +1292,10 @@ static void activate(GtkApplication *application, gpointer user_data) {
 
     state->window = gtk_application_window_new(application);
     gtk_window_set_title(GTK_WINDOW(state->window), "Compress with scompress!");
-    /* Exact 640x628 geometry: fits Advanced Options without scrolling and removes bottom blank gap */
-    gtk_window_set_default_size(GTK_WINDOW(state->window), 640, 628);
-    gtk_widget_set_size_request(state->window, 640, 628);
-    gtk_window_set_resizable(GTK_WINDOW(state->window), FALSE);
+
+    gtk_window_set_default_size(GTK_WINDOW(state->window), 660, 730);
+    gtk_widget_set_size_request(state->window, 480, 420);
+    gtk_window_set_resizable(GTK_WINDOW(state->window), TRUE);
     g_signal_connect(state->window, "close-request", G_CALLBACK(on_window_close), state);
 
     /* Minimalist Top Header */
@@ -1565,12 +1349,15 @@ static void activate(GtkApplication *application, gpointer user_data) {
     gtk_widget_set_valign(state->clear_button, GTK_ALIGN_CENTER);
     g_signal_connect(state->clear_button, "clicked", G_CALLBACK(on_clear_files), state);
 
-    state->add_button = gtk_button_new_with_label("＋ Add Images");
+    state->add_button = gtk_button_new_with_mnemonic("＋ _Add Images");
     gtk_widget_set_valign(state->add_button, GTK_ALIGN_CENTER);
     g_signal_connect(state->add_button, "clicked", G_CALLBACK(on_add_files), state);
 
     gtk_box_append(GTK_BOX(files_header), files_title_box);
     gtk_box_append(GTK_BOX(files_header), state->clear_button);
+    state->folder_button = gtk_button_new_with_mnemonic("_Folder…");
+    g_signal_connect(state->folder_button,"clicked",G_CALLBACK(choose_folder),state);
+    gtk_box_append(GTK_BOX(files_header),state->folder_button);
     gtk_box_append(GTK_BOX(files_header), state->add_button);
     gtk_box_append(GTK_BOX(files_card), files_header);
 
@@ -1674,6 +1461,11 @@ static void activate(GtkApplication *application, gpointer user_data) {
     gtk_grid_attach(GTK_GRID(grid), field_label("Output format"), 0, 3, 1, 1);
     gtk_grid_attach(GTK_GRID(grid), state->format_dropdown, 1, 3, 1, 1);
 
+    const char *profiles[] = {"Custom target & quality","Maximum quality · lossy","Balanced · lossy","Smallest size · lossy","Lossless · PNG or WebP",NULL};
+    state->profile = gtk_drop_down_new_from_strings(profiles);
+    gtk_widget_set_tooltip_text(state->profile,"Profiles override the quality slider. Lossless never resizes.");
+    gtk_grid_attach(GTK_GRID(grid),field_label("Compression"),0,4,1,1);
+    gtk_grid_attach(GTK_GRID(grid),state->profile,1,4,1,1);
     gtk_box_append(GTK_BOX(primary_card), grid);
 
     /* Neutral Replace Original Row + Caution Icon with Tooltip */
@@ -1739,7 +1531,19 @@ static void activate(GtkApplication *application, gpointer user_data) {
     gtk_grid_attach(GTK_GRID(adv_grid), field_label("Output folder"), 0, 2, 1, 1);
     gtk_grid_attach(GTK_GRID(adv_grid), output_row, 1, 2, 1, 1);
 
+    state->percent = gtk_spin_button_new_with_range(1,100,1);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(state->percent),100);
+    gtk_widget_set_tooltip_text(state->percent,"Preserve aspect ratio and never enlarge");
+    gtk_grid_attach(GTK_GRID(adv_grid),field_label("Scale (%)"),0,3,1,1);
+    gtk_grid_attach(GTK_GRID(adv_grid),state->percent,1,3,1,1);
     gtk_box_append(GTK_BOX(adv_box), adv_grid);
+    state->recursive = gtk_check_button_new_with_mnemonic("Include _subfolders");
+    state->flat = gtk_check_button_new_with_label("Flatten subfolders in the output folder");
+    gtk_box_append(GTK_BOX(adv_box),state->recursive);
+    gtk_box_append(GTK_BOX(adv_box),state->flat);
+    GtkWidget *defaults = gtk_button_new_with_mnemonic("_Reset settings");
+    g_signal_connect(defaults,"clicked",G_CALLBACK(defaults_clicked),state);
+    gtk_box_append(GTK_BOX(adv_box),defaults);
 
     state->first_frame_check = gtk_check_button_new_with_label("Extract first frame when converting animated GIFs to still formats");
     gtk_box_append(GTK_BOX(adv_box), state->first_frame_check);
@@ -1770,7 +1574,7 @@ static void activate(GtkApplication *application, gpointer user_data) {
     gtk_label_set_xalign(GTK_LABEL(brand_label), 0.0f);
     gtk_widget_set_valign(brand_label, GTK_ALIGN_CENTER);
 
-    state->run_button = gtk_button_new_with_label("Compress");
+    state->run_button = gtk_button_new_with_mnemonic("_Compress");
     gtk_widget_add_css_class(state->run_button, "suggested-action");
     gtk_widget_add_css_class(state->run_button, "run-btn");
     g_signal_connect(state->run_button, "clicked", G_CALLBACK(on_start_compression), state);
@@ -1779,6 +1583,15 @@ static void activate(GtkApplication *application, gpointer user_data) {
     gtk_box_append(GTK_BOX(footer), state->run_button);
     gtk_box_append(GTK_BOX(root), footer);
 
+    GtkWidget *fields[] = {state->profile,state->percent,state->preset_dropdown,state->format_dropdown,
+        state->metadata_dropdown,state->dimension_dropdown,state->width_spin,state->height_spin,
+        state->output_entry,state->quality_scale,state->target_entry};
+    const char *names[] = {"Compression profile","Scale percent","Target size","Output format",
+        "Metadata policy","Dimensions","Maximum width","Maximum height","Output folder",
+        "Preferred quality","Target in kilobytes"};
+    for (guint i=0;i<G_N_ELEMENTS(fields);i++)
+        gtk_accessible_update_property(GTK_ACCESSIBLE(fields[i]),GTK_ACCESSIBLE_PROPERTY_LABEL,names[i],-1);
+    load_preferences(state);
     refresh_file_list(state);
     gtk_window_present(GTK_WINDOW(state->window));
 }
@@ -1795,6 +1608,7 @@ int main(int argc, char **argv) {
         return 127;
     }
 
+    state.items = g_ptr_array_new_with_free_func((GDestroyNotify)g_strfreev);
     state.application = gtk_application_new(APP_ID, G_APPLICATION_DEFAULT_FLAGS);
     g_signal_connect(state.application, "activate", G_CALLBACK(activate), &state);
     int gtk_argc = 1;
@@ -1802,6 +1616,7 @@ int main(int argc, char **argv) {
     int status = g_application_run(G_APPLICATION(state.application), gtk_argc, gtk_argv);
 
     g_object_unref(state.application);
+    g_ptr_array_unref(state.items);
     g_ptr_array_unref(state.files);
     g_free(state.cli_path);
     return status;

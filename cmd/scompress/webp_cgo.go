@@ -18,11 +18,6 @@ static int sc_webp_features(const uint8_t* data, size_t size,
     return 0;
 }
 
-static uint8_t* sc_webp_decode(const uint8_t* data, size_t size,
-                               int* width, int* height) {
-    return WebPDecodeRGBA(data, size, width, height);
-}
-
 static size_t sc_webp_encode(const uint8_t* rgba, int width, int height,
                              int stride, float quality, uint8_t** output) {
     return WebPEncodeRGBA(rgba, width, height, stride, quality, output);
@@ -34,13 +29,26 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"image/color"
-	"os"
+	"image/draw"
+	"io"
 	"unsafe"
 )
 
 func decodeWebPFile(path string) (image.Image, bool, error) {
-	data, err := os.ReadFile(path)
+	f, err := openInput(path)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	if info.Size() > 128<<20 {
+		return nil, false, errors.New("WebP exceeds 128 MiB input limit")
+	}
+	data := make([]byte, info.Size())
+	_, err = io.ReadFull(f, data)
 	if err != nil {
 		return nil, false, err
 	}
@@ -57,23 +65,11 @@ func decodeWebPFile(path string) (image.Image, bool, error) {
 	if width < 1 || height < 1 || int64(width)*int64(height) > 100_000_000 {
 		return nil, false, errors.New("invalid or excessively large WebP dimensions")
 	}
-	var cWidth, cHeight C.int
-	pixels := C.sc_webp_decode((*C.uint8_t)(unsafe.Pointer(&data[0])), C.size_t(len(data)), &cWidth, &cHeight)
-	if pixels == nil {
+	// libwebp writes directly to Go memory during this synchronous call.
+	img := image.NewNRGBA(image.Rect(0, 0, width, height))
+	if C.WebPDecodeRGBAInto((*C.uint8_t)(unsafe.Pointer(&data[0])), C.size_t(len(data)), (*C.uint8_t)(unsafe.Pointer(&img.Pix[0])), C.size_t(len(img.Pix)), C.int(img.Stride)) == nil {
 		return nil, false, errors.New("WebP decoder could not decode the image")
 	}
-	defer C.WebPFree(unsafe.Pointer(pixels))
-	width, height = int(cWidth), int(cHeight)
-	if width < 1 || height < 1 || int64(width)*int64(height) > 100_000_000 {
-		return nil, false, errors.New("invalid WebP decoder dimensions")
-	}
-	length := width * height * 4
-	if uint64(length) > uint64(^uint32(0)>>1) {
-		return nil, false, errors.New("WebP image buffer is too large for this build")
-	}
-	bytes := C.GoBytes(unsafe.Pointer(pixels), C.int(length))
-	img := image.NewNRGBA(image.Rect(0, 0, width, height))
-	copy(img.Pix, bytes)
 	return img, false, nil
 }
 
@@ -98,16 +94,15 @@ func encodeWebP(img image.Image, quality int) ([]byte, error) {
 	if int64(width)*int64(height) > 100_000_000 {
 		return nil, errors.New("image dimensions exceed the 100-megapixel safety limit")
 	}
-	rgba := make([]byte, width*height*4)
-	for y := 0; y < height; y++ {
-		for x := 0; x < width; x++ {
-			c := color.NRGBAModel.Convert(img.At(bounds.Min.X+x, bounds.Min.Y+y)).(color.NRGBA)
-			i := (y*width + x) * 4
-			rgba[i], rgba[i+1], rgba[i+2], rgba[i+3] = c.R, c.G, c.B, c.A
-		}
-	}
+	rgba := asNRGBA(img)
 	var output *C.uint8_t
-	size := C.sc_webp_encode((*C.uint8_t)(unsafe.Pointer(&rgba[0])), C.int(width), C.int(height), C.int(width*4), C.float(quality), &output)
+	pixels := (*C.uint8_t)(unsafe.Pointer(&rgba.Pix[0]))
+	var size C.size_t
+	if quality == 0 {
+		size = C.WebPEncodeLosslessRGBA(pixels, C.int(width), C.int(height), C.int(rgba.Stride), &output)
+	} else {
+		size = C.sc_webp_encode(pixels, C.int(width), C.int(height), C.int(rgba.Stride), C.float(quality), &output)
+	}
 	if size == 0 || output == nil {
 		return nil, errors.New("WebP encoder failed")
 	}
@@ -116,4 +111,13 @@ func encodeWebP(img image.Image, quality int) ([]byte, error) {
 		return nil, errors.New("WebP output is too large for this build")
 	}
 	return C.GoBytes(unsafe.Pointer(output), C.int(size)), nil
+}
+
+func asNRGBA(img image.Image) *image.NRGBA {
+	if n, ok := img.(*image.NRGBA); ok {
+		return n
+	}
+	dst := image.NewNRGBA(img.Bounds())
+	draw.Draw(dst, dst.Bounds(), img, img.Bounds().Min, draw.Src)
+	return dst
 }

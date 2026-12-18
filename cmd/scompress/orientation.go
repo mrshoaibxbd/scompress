@@ -6,13 +6,12 @@ import (
 	"image"
 	"image/color"
 	"io"
-	"os"
 )
 
 // readJPEGOrientation reads only JPEG marker headers and the small EXIF APP1
 // segment; it does not load the whole photo into memory a second time.
 func readJPEGOrientation(path string) int {
-	f, err := os.Open(path)
+	f, err := openInput(path)
 	if err != nil {
 		return 1
 	}
@@ -56,7 +55,7 @@ func readJPEGOrientation(path string) int {
 			if _, err := io.ReadFull(r, payload); err != nil {
 				return 1
 			}
-			if orientation := parseEXIFOrientation(payload); orientation >= 1 && orientation <= 8 {
+			if orientation := parseEXIFOrientation(payload); orientation > 1 && orientation <= 8 {
 				return orientation
 			}
 		} else {

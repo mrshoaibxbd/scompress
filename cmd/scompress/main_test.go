@@ -302,7 +302,7 @@ func TestExpandInputsRecursiveMirrorsAndSkipsOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	files, roots, err := expandInputs([]string{root}, true, output, false)
+	files, roots, err := expandInputs([]string{root}, true, output, false, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -321,7 +321,7 @@ func TestExpandInputsRecursiveMirrorsAndSkipsOutput(t *testing.T) {
 
 func TestRecursiveOutputCannotBeInputRoot(t *testing.T) {
 	root := t.TempDir()
-	if _, _, err := expandInputs([]string{root}, true, root, false); err == nil {
+	if _, _, err := expandInputs([]string{root}, true, root, false, false); err == nil {
 		t.Fatal("expected recursive output root to be rejected")
 	}
 }

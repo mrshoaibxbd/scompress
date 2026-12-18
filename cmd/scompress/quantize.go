@@ -20,103 +20,6 @@ type colorBox struct {
 	rangeR, rangeG, rangeB int
 }
 
-// toPaletted creates an image-specific median-cut palette. It handles binary
-// transparency (the formats that call it only support fully transparent or
-// fully opaque pixels) and avoids a fixed web-safe palette.
-func toPaletted(img image.Image, maxColors int) *image.Paletted {
-	bounds := img.Bounds()
-	transparent := false
-	histogram := make(map[uint16]*histogramColor, 32768)
-
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		for x := bounds.Min.X; x < bounds.Max.X; x++ {
-			c := color.NRGBAModel.Convert(img.At(x, y)).(color.NRGBA)
-			if c.A == 0 {
-				transparent = true
-				continue
-			}
-			key := uint16(c.R>>3)<<10 | uint16(c.G>>3)<<5 | uint16(c.B>>3)
-			entry := histogram[key]
-			if entry == nil {
-				entry = &histogramColor{}
-				histogram[key] = entry
-			}
-			entry.count++
-			entry.sumR += int64(c.R)
-			entry.sumG += int64(c.G)
-			entry.sumB += int64(c.B)
-		}
-	}
-
-	items := make([]histogramColor, 0, len(histogram))
-	for _, entry := range histogram {
-		entry.r = uint8(entry.sumR / entry.count)
-		entry.g = uint8(entry.sumG / entry.count)
-		entry.b = uint8(entry.sumB / entry.count)
-		items = append(items, *entry)
-	}
-
-	colorLimit := maxColors
-	if transparent {
-		colorLimit--
-	}
-	if colorLimit < 1 {
-		colorLimit = 1
-	}
-	colors := medianCut(items, colorLimit)
-	pal := make(color.Palette, 0, len(colors)+1)
-	if transparent {
-		pal = append(pal, color.NRGBA{A: 0})
-	}
-	for _, c := range colors {
-		pal = append(pal, color.NRGBA{R: c.r, G: c.g, B: c.b, A: 255})
-	}
-	if len(pal) == 0 {
-		pal = append(pal, color.NRGBA{A: 255})
-	}
-
-	// Precompute nearest palette entries for every 5-bit RGB bin. This keeps
-	// pixel mapping fast even for multi-megapixel photographs.
-	lookup := make([]uint8, 1<<15)
-	paletteStart := 0
-	if transparent {
-		paletteStart = 1
-	}
-	for key := 0; key < len(lookup); key++ {
-		r := uint8(((key>>10)&31)*8 + 4)
-		g := uint8(((key>>5)&31)*8 + 4)
-		b := uint8((key&31)*8 + 4)
-		bestIndex := paletteStart
-		bestDistance := int64(1<<62 - 1)
-		for i := paletteStart; i < len(pal); i++ {
-			p := color.NRGBAModel.Convert(pal[i]).(color.NRGBA)
-			dr := int64(int(r) - int(p.R))
-			dg := int64(int(g) - int(p.G))
-			db := int64(int(b) - int(p.B))
-			distance := 30*dr*dr + 59*dg*dg + 11*db*db
-			if distance < bestDistance {
-				bestDistance = distance
-				bestIndex = i
-			}
-		}
-		lookup[key] = uint8(bestIndex)
-	}
-
-	out := image.NewPaletted(bounds, pal)
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		for x := bounds.Min.X; x < bounds.Max.X; x++ {
-			c := color.NRGBAModel.Convert(img.At(x, y)).(color.NRGBA)
-			if transparent && c.A == 0 {
-				out.SetColorIndex(x, y, 0)
-				continue
-			}
-			key := uint16(c.R>>3)<<10 | uint16(c.G>>3)<<5 | uint16(c.B>>3)
-			out.SetColorIndex(x, y, lookup[key])
-		}
-	}
-	return out
-}
-
 func medianCut(items []histogramColor, limit int) []histogramColor {
 	if len(items) == 0 {
 		return []histogramColor{{r: 0, g: 0, b: 0, count: 1}}
@@ -239,11 +142,11 @@ type rgbaColorBox struct {
 	ranges [4]int
 }
 
-// toPalettedRGBA creates an adaptive palette that retains partial alpha,
-// which matters for transparent PNGs with anti-aliased edges.
-func toPalettedRGBA(img image.Image, maxColors int) *image.Paletted {
+// Reuse the histogram across palette sizes at the same resolution.
+func paletteBuilder(img image.Image) func(int) *image.Paletted {
 	bounds := img.Bounds()
-	histogram := make(map[uint32]*rgbaHistogramColor, 1<<16)
+	histogram := make(map[uint32]*rgbaHistogramColor)
+	var keys []uint32
 	hasTransparent := false
 	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
 		for x := bounds.Min.X; x < bounds.Max.X; x++ {
@@ -255,6 +158,7 @@ func toPalettedRGBA(img image.Image, maxColors int) *image.Paletted {
 			key := uint32(c.R>>3)<<13 | uint32(c.G>>3)<<8 | uint32(c.B>>3)<<3 | uint32(c.A>>5)
 			entry := histogram[key]
 			if entry == nil {
+				keys = append(keys, key)
 				entry = &rgbaHistogramColor{}
 				histogram[key] = entry
 			}
@@ -267,68 +171,76 @@ func toPalettedRGBA(img image.Image, maxColors int) *image.Paletted {
 	}
 
 	items := make([]rgbaHistogramColor, 0, len(histogram))
-	for _, entry := range histogram {
+	for _, key := range keys {
+		entry := histogram[key]
 		entry.r = uint8(entry.sumR / entry.count)
 		entry.g = uint8(entry.sumG / entry.count)
 		entry.b = uint8(entry.sumB / entry.count)
 		entry.a = uint8(entry.sumA / entry.count)
 		items = append(items, *entry)
 	}
-	colorLimit := maxColors
-	if hasTransparent {
-		colorLimit--
-	}
-	if colorLimit < 1 {
-		colorLimit = 1
-	}
-	colors := medianCutRGBA(items, colorLimit)
-	pal := make(color.Palette, 0, len(colors)+1)
-	if hasTransparent {
-		pal = append(pal, color.NRGBA{A: 0})
-	}
-	for _, c := range colors {
-		pal = append(pal, color.NRGBA{R: c.r, G: c.g, B: c.b, A: c.a})
-	}
-	paletteStart := 0
-	if hasTransparent {
-		paletteStart = 1
-	}
+	return func(maxColors int) *image.Paletted {
+		colorLimit := maxColors
+		if hasTransparent {
+			colorLimit--
+		}
+		if colorLimit < 1 {
+			colorLimit = 1
+		}
+		colors := medianCutRGBA(append([]rgbaHistogramColor(nil), items...), colorLimit)
+		// PNG omits trailing opaque alpha entries in tRNS.
+		sort.SliceStable(colors, func(i, j int) bool {
+			if colors[i].a == colors[j].a {
+				return colors[i].count > colors[j].count
+			}
+			return colors[i].a < colors[j].a
+		})
+		pal := make(color.Palette, 0, len(colors)+1)
+		if hasTransparent {
+			pal = append(pal, color.NRGBA{A: 0})
+		}
+		for _, c := range colors {
+			pal = append(pal, color.NRGBA{R: c.r, G: c.g, B: c.b, A: c.a})
+		}
+		paletteStart := 0
+		if hasTransparent {
+			paletteStart = 1
+		}
 
-	lookup := make([]uint8, 1<<18)
-	for key := 0; key < len(lookup); key++ {
-		r := uint8(((key>>13)&31)*8 + 4)
-		g := uint8(((key>>8)&31)*8 + 4)
-		b := uint8(((key>>3)&31)*8 + 4)
-		a := uint8((key&7)*32 + 16)
-		bestIndex := paletteStart
-		bestDistance := int64(1<<62 - 1)
-		for i := paletteStart; i < len(pal); i++ {
-			p := color.NRGBAModel.Convert(pal[i]).(color.NRGBA)
-			dr := int64(int(r) - int(p.R))
-			dg := int64(int(g) - int(p.G))
-			db := int64(int(b) - int(p.B))
-			da := int64(int(a) - int(p.A))
-			distance := 30*dr*dr + 59*dg*dg + 11*db*db + 50*da*da
-			if distance < bestDistance {
-				bestDistance, bestIndex = distance, i
+		lookup := make([]uint8, 1<<18)
+		for index, key := range keys {
+			c := items[index]
+			r, g, b, a := c.r, c.g, c.b, c.a
+			bestIndex := paletteStart
+			bestDistance := int64(1<<62 - 1)
+			for i := paletteStart; i < len(pal); i++ {
+				p := color.NRGBAModel.Convert(pal[i]).(color.NRGBA)
+				dr := int64(int(r) - int(p.R))
+				dg := int64(int(g) - int(p.G))
+				db := int64(int(b) - int(p.B))
+				da := int64(int(a) - int(p.A))
+				distance := 30*dr*dr + 59*dg*dg + 11*db*db + 50*da*da
+				if distance < bestDistance {
+					bestDistance, bestIndex = distance, i
+				}
+			}
+			lookup[key] = uint8(bestIndex)
+		}
+
+		out := image.NewPaletted(bounds, pal)
+		for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
+			for x := bounds.Min.X; x < bounds.Max.X; x++ {
+				c := color.NRGBAModel.Convert(img.At(x, y)).(color.NRGBA)
+				if hasTransparent && c.A == 0 {
+					out.SetColorIndex(x, y, 0)
+					continue
+				}
+				key := uint32(c.R>>3)<<13 | uint32(c.G>>3)<<8 | uint32(c.B>>3)<<3 | uint32(c.A>>5)
+				out.SetColorIndex(x, y, lookup[key])
 			}
 		}
-		lookup[key] = uint8(bestIndex)
+		return out
 	}
-
-	out := image.NewPaletted(bounds, pal)
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		for x := bounds.Min.X; x < bounds.Max.X; x++ {
-			c := color.NRGBAModel.Convert(img.At(x, y)).(color.NRGBA)
-			if hasTransparent && c.A == 0 {
-				out.SetColorIndex(x, y, 0)
-				continue
-			}
-			key := uint32(c.R>>3)<<13 | uint32(c.G>>3)<<8 | uint32(c.B>>3)<<3 | uint32(c.A>>5)
-			out.SetColorIndex(x, y, lookup[key])
-		}
-	}
-	return out
 }
 
 func medianCutRGBA(items []rgbaHistogramColor, limit int) []rgbaHistogramColor {
@@ -427,11 +339,12 @@ func splitRGBBox(box rgbaColorBox) (rgbaColorBox, rgbaColorBox) {
 // toPalettedFrames builds one shared palette for every GIF frame. A common
 // palette both avoids color flicker and is substantially faster than running
 // the full median-cut and nearest-color search independently per frame.
-func toPalettedFrames(frames []image.Image, maxColors int) []*image.Paletted {
+func toPalettedFrames(frames []image.Image, maxColors int, compact bool) []*image.Paletted {
 	if len(frames) == 0 {
 		return nil
 	}
-	histogram := make(map[uint16]*histogramColor, 32768)
+	histogram := make(map[uint16]*histogramColor)
+	var keys []uint16
 	transparent := false
 	for _, img := range frames {
 		bounds := img.Bounds()
@@ -445,6 +358,7 @@ func toPalettedFrames(frames []image.Image, maxColors int) []*image.Paletted {
 				key := uint16(c.R>>3)<<10 | uint16(c.G>>3)<<5 | uint16(c.B>>3)
 				entry := histogram[key]
 				if entry == nil {
+					keys = append(keys, key)
 					entry = &histogramColor{}
 					histogram[key] = entry
 				}
@@ -457,11 +371,16 @@ func toPalettedFrames(frames []image.Image, maxColors int) []*image.Paletted {
 	}
 
 	items := make([]histogramColor, 0, len(histogram))
-	for _, entry := range histogram {
+	for _, key := range keys {
+		entry := histogram[key]
 		entry.r = uint8(entry.sumR / entry.count)
 		entry.g = uint8(entry.sumG / entry.count)
 		entry.b = uint8(entry.sumB / entry.count)
 		items = append(items, *entry)
+	}
+	// A 128-entry table uses one fewer LZW code bit for simple stills.
+	if compact && len(items) <= 256 {
+		maxColors = min(maxColors, 128)
 	}
 	colorLimit := maxColors
 	if transparent {
@@ -487,7 +406,7 @@ func toPalettedFrames(frames []image.Image, maxColors int) []*image.Paletted {
 	if transparent {
 		paletteStart = 1
 	}
-	for key := 0; key < len(lookup); key++ {
+	for key := range histogram {
 		r := uint8(((key>>10)&31)*8 + 4)
 		g := uint8(((key>>5)&31)*8 + 4)
 		b := uint8((key&31)*8 + 4)

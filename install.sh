@@ -65,11 +65,12 @@ cat > "$APP_TMP" <<DESKTOP
 [Desktop Entry]
 Type=Application
 Name=scompress Image Compressor
-Comment=Compress images locally with scompress
+Comment=Compress, resize and compare images offline
+Keywords=Photo;Compress;Resize;Convert;WebP;PNG;JPEG;GIF;
 Icon=scompress
 Exec="$GUI_ESCAPED"
 Terminal=false
-Categories=Graphics;Utility;
+Categories=Graphics;2DGraphics;RasterGraphics;
 StartupNotify=true
 DESKTOP
 chmod 0644 "$APP_TMP"

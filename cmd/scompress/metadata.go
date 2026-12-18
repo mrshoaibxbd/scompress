@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bufio"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/crc32"
-	"os"
+	"io"
+	"strings"
 )
 
 type pngMetadataChunk struct {
@@ -19,11 +21,11 @@ func imageMetadata(path, format string, mode metadataMode) ([]byte, error) {
 	}
 	switch format {
 	case "jpeg":
-		return readJPEGMetadata(path, mode == metadataKeep)
+		return readJPEGMetadata(path, mode)
 	case "png":
-		return readPNGMetadata(path, mode == metadataKeep)
+		return readPNGMetadata(path, mode)
 	case "gif", "webp":
-		if mode == metadataKeep {
+		if mode >= metadataKeep {
 			return nil, fmt.Errorf("--keep-metadata is not available for %s yet; use the default privacy mode or --no-metadata", format)
 		}
 		return nil, nil
@@ -32,64 +34,111 @@ func imageMetadata(path, format string, mode metadataMode) ([]byte, error) {
 	}
 }
 
+const (
+	keepICC metadataMode = 1 << (iota + 2)
+	keepEXIF
+	keepIPTC
+	keepXMP
+	keepComments
+	maxMetadata = 8 << 20
+)
+
+func retention(value string) (metadataMode, error) {
+	var mode metadataMode
+	for _, name := range strings.Split(value, ",") {
+		switch name {
+		case "icc":
+			mode |= keepICC
+		case "exif":
+			mode |= keepEXIF
+		case "iptc":
+			mode |= keepIPTC
+		case "xmp":
+			mode |= keepXMP
+		case "comments":
+			mode |= keepComments
+		default:
+			return 0, fmt.Errorf("unknown metadata class %q", name)
+		}
+	}
+	return mode, nil
+}
+
 // readJPEGMetadata extracts metadata markers before the first scan. The default
 // privacy mode keeps only embedded ICC color profiles; --keep-metadata also
 // retains EXIF, XMP, IPTC and comments. EXIF orientation is normalized because
 // the decoded pixels have already been rotated into their displayed orientation.
-func readJPEGMetadata(path string, keepAll bool) ([]byte, error) {
-	data, err := os.ReadFile(path)
+func readJPEGMetadata(path string, mode metadataMode) ([]byte, error) {
+	f, err := openInput(path)
 	if err != nil {
 		return nil, err
 	}
-	if len(data) < 4 || data[0] != 0xff || data[1] != 0xd8 {
-		return nil, errors.New("invalid JPEG header while reading metadata")
+	defer f.Close()
+	r := bufio.NewReader(f)
+	var head [2]byte
+	if _, err = io.ReadFull(r, head[:]); err != nil || head != [2]byte{255, 216} {
+		return nil, errors.New("invalid JPEG header")
 	}
 	var out []byte
-	for pos := 2; pos < len(data); {
-		if data[pos] != 0xff {
-			break
+	for {
+		marker, err := r.ReadByte()
+		if err != nil {
+			return nil, err
 		}
-		start := pos
-		for pos < len(data) && data[pos] == 0xff {
-			pos++
+		for marker == 255 {
+			marker, err = r.ReadByte()
+			if err != nil {
+				return nil, err
+			}
 		}
-		if pos >= len(data) {
-			break
+		if marker == 0xda || marker == 0xd9 {
+			return out, nil
 		}
-		marker := data[pos]
-		pos++
-		if marker == 0xda || marker == 0xd9 { // SOS or EOI
-			break
-		}
-		if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) {
+		if marker == 1 || marker >= 0xd0 && marker <= 0xd7 {
 			continue
 		}
-		if pos+2 > len(data) {
-			break
+		if _, err = io.ReadFull(r, head[:]); err != nil {
+			return nil, err
 		}
-		segmentLength := int(binary.BigEndian.Uint16(data[pos : pos+2]))
-		if segmentLength < 2 || pos+segmentLength > len(data) {
-			break
+		n := int(binary.BigEndian.Uint16(head[:])) - 2
+		if n < 0 {
+			return nil, errors.New("invalid JPEG marker length")
 		}
-		end := pos + segmentLength
-		payload := data[pos+2 : end]
-		keep := false
-		switch marker {
-		case 0xe2: // APP2: ICC profile
-			keep = keepAll || hasPrefix(payload, []byte("ICC_PROFILE\x00"))
-		case 0xe1, 0xed, 0xfe: // EXIF/XMP, IPTC, and comments
-			keep = keepAll
-		}
-		if keep {
-			segment := append([]byte(nil), data[start:end]...)
-			if marker == 0xe1 {
-				normalizeEXIFOrientationMarker(segment)
+		if marker != 0xe1 && marker != 0xe2 && marker != 0xed && marker != 0xfe {
+			if _, err = io.CopyN(io.Discard, r, int64(n)); err != nil {
+				return nil, err
 			}
-			out = append(out, segment...)
+			continue
 		}
-		pos = end
+		payload := make([]byte, n)
+		if _, err = io.ReadFull(r, payload); err != nil {
+			return nil, err
+		}
+		var class metadataMode
+		switch {
+		case marker == 0xe2 && hasPrefix(payload, []byte("ICC_PROFILE\x00")):
+			class = keepICC
+		case marker == 0xe1 && hasPrefix(payload, []byte("Exif\x00\x00")):
+			class = keepEXIF
+		case marker == 0xe1 && hasPrefix(payload, []byte("http://ns.adobe.com/x")):
+			class = keepXMP
+		case marker == 0xed:
+			class = keepIPTC
+		case marker == 0xfe:
+			class = keepComments
+		}
+		if mode == metadataKeep || mode&class != 0 || mode == metadataPrivacy && class == keepICC {
+			if len(out)+4+n > maxMetadata {
+				return nil, errors.New("retained metadata exceeds 8 MiB")
+			}
+			start := len(out)
+			out = append(out, 255, marker, head[0], head[1])
+			out = append(out, payload...)
+			if class == keepEXIF {
+				normalizeEXIFOrientationMarker(out[start:])
+			}
+		}
 	}
-	return out, nil
 }
 
 func normalizeEXIFOrientationMarker(segment []byte) {
@@ -159,29 +208,51 @@ func insertJPEGMetadata(encoded, metadata []byte) ([]byte, error) {
 	return out, nil
 }
 
-func readPNGMetadata(path string, keepAll bool) ([]byte, error) {
-	data, err := os.ReadFile(path)
+func readPNGMetadata(path string, mode metadataMode) ([]byte, error) {
+	f, err := openInput(path)
 	if err != nil {
 		return nil, err
 	}
-	chunks, err := parsePNGChunks(data)
-	if err != nil {
-		return nil, fmt.Errorf("read PNG metadata: %w", err)
+	defer f.Close()
+	var head [8]byte
+	if _, err = io.ReadFull(f, head[:]); err != nil || string(head[:]) != "\x89PNG\r\n\x1a\n" {
+		return nil, errors.New("invalid PNG signature")
 	}
 	var out []byte
-	for _, chunk := range chunks {
-		keep := false
-		switch chunk.typ {
-		case "cHRM", "gAMA", "iCCP", "sBIT", "sRGB", "pHYs":
-			keep = true
-		case "eXIf", "tEXt", "zTXt", "iTXt":
-			keep = keepAll
+	for {
+		if _, err = io.ReadFull(f, head[:]); err != nil {
+			return nil, err
 		}
-		if keep {
-			out = append(out, chunk.raw...)
+		n := int64(binary.BigEndian.Uint32(head[:4])) + 4
+		keep := false
+		switch string(head[4:]) {
+		case "IEND":
+			return out, nil
+		case "iCCP":
+			keep = mode == metadataKeep || mode == metadataPrivacy || mode&keepICC != 0
+		case "cHRM", "gAMA", "sBIT", "sRGB", "pHYs":
+			keep = mode == metadataPrivacy || mode == metadataKeep
+		case "eXIf":
+			keep = mode == metadataKeep || mode&keepEXIF != 0
+		case "tEXt", "zTXt", "iTXt":
+			keep = mode == metadataKeep
+		}
+		if !keep {
+			if _, err = f.Seek(n, io.SeekCurrent); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		if int64(len(out))+8+n > maxMetadata {
+			return nil, errors.New("retained metadata exceeds 8 MiB")
+		}
+		out = append(out, head[:]...)
+		start := len(out)
+		out = append(out, make([]byte, n)...)
+		if _, err = io.ReadFull(f, out[start:]); err != nil {
+			return nil, err
 		}
 	}
-	return out, nil
 }
 
 func parsePNGChunks(data []byte) ([]pngMetadataChunk, error) {
@@ -202,7 +273,7 @@ func parsePNGChunkSequence(data []byte, requireIHDR bool) ([]pngMetadataChunk, e
 		length := int(length64)
 		typ := string(data[pos+4 : pos+8])
 		end := pos + 12 + length
-		raw := append([]byte(nil), data[pos:end]...)
+		raw := data[pos:end]
 		chunks = append(chunks, pngMetadataChunk{typ: typ, raw: raw})
 		pos = end
 		if typ == "IEND" {
