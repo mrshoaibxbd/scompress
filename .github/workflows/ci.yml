@@ -48,7 +48,7 @@ jobs:
         run: go vet ./cmd/scompress
 
       - name: Check shell scripts
-        run: bash -n build.sh build-and-install.sh install.sh uninstall.sh scripts/package-release.sh
+        run: make check-shell
 
       - name: Check release documentation and packaging inputs
         run: |
@@ -60,6 +60,9 @@ jobs:
 
       - name: Build CLI and GTK application
         run: ./build.sh
+
+      - name: Test replacement and recovery
+        run: make test-replacement
 
       - name: Verify build outputs
         run: |

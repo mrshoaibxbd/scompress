@@ -20,3 +20,15 @@ uninstall:
 
 clean:
 	rm -f dist/linux-amd64/scompress dist/linux-amd64/scompress-gui
+
+.PHONY: check-shell test-replacement
+check-shell:
+	@for script in *.sh scripts/*.sh integrations/nautilus/*; do \
+		bash -n "$$script" || exit 1; \
+	done
+
+test-replacement:
+	@set -e; test_bin=$$(mktemp); trap 'rm -f "$$test_bin"' EXIT; \
+	$(CC) -std=c11 -Wall -Wextra -Wformat=2 ui/replacement_test.c \
+		$$(pkg-config --cflags --libs gtk4) -o "$$test_bin"; \
+	"$$test_bin"

@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <errno.h>
 #include <string.h>
 #include <stdlib.h>
@@ -12,7 +13,7 @@
 #include <limits.h>
 
 #define APP_ID "com.shoaib.scompress"
-#define APP_VERSION "2.4.2"
+#define APP_VERSION "2.4.3"
 #define MAX_FILES 512
 
 typedef struct {
@@ -96,8 +97,8 @@ typedef struct {
     gchar *stage_file;
     gchar *backup_file;
     struct stat before;
+    struct stat staged;
     gboolean has_output;
-    gboolean backup_created;
     gboolean committed;
 } ReplaceItem;
 
@@ -682,6 +683,7 @@ static void argv_add(GPtrArray *args, const gchar *value) {
 static gchar **build_cli_argv(const Job *job, const gchar *input, const gchar *stage_dir) {
     GPtrArray *args = g_ptr_array_new_with_free_func(g_free);
     argv_add(args, job->cli_path);
+    argv_add(args, "--literal");
     if (input) argv_add(args, input);
     else {
         for (guint i = 0; i < job->file_count; i++) argv_add(args, job->files[i]);
@@ -746,12 +748,18 @@ static gboolean run_process(gchar **argv, gchar **combined_output, GError **erro
     return g_spawn_check_wait_status(wait_status, error);
 }
 
+// Linking and exchanging files change ctime. Verify all other identity and
+// content attributes across those operations and refresh ctime afterwards.
+static gboolean same_file(const struct stat *a, const struct stat *b) {
+    return S_ISREG(a->st_mode) && a->st_dev == b->st_dev && a->st_ino == b->st_ino &&
+           a->st_mode == b->st_mode && a->st_uid == b->st_uid && a->st_gid == b->st_gid &&
+           a->st_size == b->st_size && a->st_mtim.tv_sec == b->st_mtim.tv_sec &&
+           a->st_mtim.tv_nsec == b->st_mtim.tv_nsec;
+}
+
 static gboolean same_source_file(const gchar *path, const struct stat *before) {
     struct stat now;
-    if (g_lstat(path, &now) != 0 || !S_ISREG(now.st_mode)) return FALSE;
-    return now.st_dev == before->st_dev && now.st_ino == before->st_ino &&
-           now.st_size == before->st_size && now.st_mtim.tv_sec == before->st_mtim.tv_sec &&
-           now.st_mtim.tv_nsec == before->st_mtim.tv_nsec &&
+    return g_lstat(path, &now) == 0 && same_file(&now, before) &&
            now.st_ctim.tv_sec == before->st_ctim.tv_sec &&
            now.st_ctim.tv_nsec == before->st_ctim.tv_nsec;
 }
@@ -762,9 +770,9 @@ static gchar *find_single_stage_file(const gchar *directory, GError **error) {
     const gchar *name;
     gchar *found = NULL;
     while ((name = g_dir_read_name(dir)) != NULL) {
-        if (name[0] == '.') continue;
         gchar *path = g_build_filename(directory, name, NULL);
-        if (g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+        struct stat entry;
+        if (g_lstat(path, &entry) == 0 && S_ISREG(entry.st_mode)) {
             if (found) {
                 g_set_error(error, G_FILE_ERROR, G_FILE_ERROR_FAILED,
                             "More than one output appeared in the staging directory.");
@@ -774,45 +782,73 @@ static gchar *find_single_stage_file(const gchar *directory, GError **error) {
             }
             found = path;
         } else {
+            g_set_error_literal(error, G_FILE_ERROR, G_FILE_ERROR_FAILED, "Unexpected staging entry.");
             g_free(path);
+            g_clear_pointer(&found, g_free);
+            break;
         }
     }
     g_dir_close(dir);
     return found;
 }
 
-static void cleanup_replace_items(ReplaceItem *items, guint count, gboolean keep_backups) {
+static void cleanup_replace_items(ReplaceItem *items, guint count, gboolean keep_backups, GString *log) {
     for (guint i = 0; i < count; i++) {
-        if (items[i].stage_file) g_unlink(items[i].stage_file);
-        if (items[i].stage_dir) g_rmdir(items[i].stage_dir);
-        if ((!keep_backups || !items[i].committed) && items[i].backup_file) g_unlink(items[i].backup_file);
-        g_free(items[i].source);
-        g_free(items[i].stage_dir);
-        g_free(items[i].stage_file);
-        g_free(items[i].backup_file);
+        ReplaceItem *item = &items[i];
+        if (item->stage_dir && !(keep_backups && item->committed)) {
+            if (item->stage_file) g_unlink(item->stage_file);
+            if (item->backup_file) g_unlink(item->backup_file);
+            if (g_rmdir(item->stage_dir) != 0)
+                g_string_append_printf(log, "  Check remaining files in %s\n", item->stage_dir);
+        }
+        g_free(item->source);
+        g_free(item->stage_dir);
+        g_free(item->stage_file);
+        g_free(item->backup_file);
     }
     g_free(items);
 }
 
-static gchar *create_backup_link(const gchar *source, const gchar *parent, GError **error) {
-    gchar *template = g_build_filename(parent, ".scompress-backup-XXXXXX", NULL);
-    gint fd = g_mkstemp(template);
-    if (fd < 0) {
-        g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(errno),
-                    "Could not reserve a backup filename: %s", g_strerror(errno));
-        g_free(template);
-        return NULL;
+static gboolean prepare_backup(ReplaceItem *item) {
+    if (!same_source_file(item->source, &item->before)) return FALSE;
+    gchar *path = g_build_filename(item->stage_dir, ".original", NULL);
+    if (link(item->source, path) != 0) {
+        g_free(path);
+        return FALSE;
     }
-    close(fd);
-    if (g_unlink(template) != 0 || link(source, template) != 0) {
-        gint saved_errno = errno;
-        g_set_error(error, G_FILE_ERROR, g_file_error_from_errno(saved_errno),
-                    "Could not create a recovery link for %s: %s", source, g_strerror(saved_errno));
-        g_unlink(template);
-        g_free(template);
-        return NULL;
+    item->backup_file = path;
+    struct stat linked;
+    if (g_lstat(path, &linked) != 0 || !same_file(&linked, &item->before)) return FALSE;
+    item->before = linked;
+    return TRUE;
+}
+
+// Exchange instead of overwriting: even a change in the final check-to-rename
+// window stays recoverable inside the private staging directory.
+static gboolean exchange_files(ReplaceItem *item, gboolean rollback) {
+    const struct stat *expected = rollback ? &item->staged : &item->before;
+    if (!same_source_file(item->source, expected) ||
+        (!rollback && !same_source_file(item->stage_file, &item->staged))) {
+        errno = ESTALE;
+        return FALSE;
     }
-    return template;
+    if (renameat2(AT_FDCWD, item->stage_file, AT_FDCWD, item->source, RENAME_EXCHANGE) != 0)
+        return FALSE;
+    item->committed = TRUE; // Keep both paths until verified, even on a rollback conflict.
+    struct stat moved, installed;
+    if (g_lstat(item->source, &installed) != 0 ||
+        !same_file(&installed, rollback ? &item->before : &item->staged)) {
+        errno = ESTALE;
+        return FALSE;
+    }
+    if (!rollback) item->staged = installed;
+    if (g_lstat(item->stage_file, &moved) != 0 || !same_file(&moved, expected)) {
+        errno = ESTALE;
+        return FALSE;
+    }
+    if (!rollback) item->before = moved;
+    item->committed = !rollback;
+    return TRUE;
 }
 
 static JobResult *run_replace_job(const Job *job) {
@@ -886,7 +922,8 @@ static JobResult *run_replace_job(const Job *job) {
             g_free(parent);
             continue;
         }
-        if (g_chmod(item->stage_file, item->before.st_mode & 07777) != 0) {
+        if (g_chmod(item->stage_file, item->before.st_mode & 0777) != 0 ||
+            g_lstat(item->stage_file, &item->staged) != 0) {
             g_string_append_printf(log, "  Error     : Could not preserve file permissions: %s\n", g_strerror(errno));
             failed = TRUE;
             g_free(parent);
@@ -911,16 +948,11 @@ static JobResult *run_replace_job(const Job *job) {
     if (!failed && staged > 0) {
         for (guint i = 0; i < job->file_count; i++) {
             if (!items[i].has_output) continue;
-            gchar *parent = g_path_get_dirname(items[i].source);
-            items[i].backup_file = create_backup_link(items[i].source, parent, &error);
-            g_free(parent);
-            if (!items[i].backup_file) {
-                g_string_append_printf(log, "  Error     : Could not prepare recovery backup: %s\n", error ? error->message : "unknown error");
-                g_clear_error(&error);
+            if (!prepare_backup(&items[i])) {
+                g_string_append_printf(log, "  Error     : Could not safely back up %s\n", items[i].source);
                 failed = TRUE;
                 break;
             }
-            items[i].backup_created = TRUE;
         }
     }
 
@@ -928,44 +960,46 @@ static JobResult *run_replace_job(const Job *job) {
         emit_progress(job->state, result->processed_count, "Applying replacements…", "Committing the verified output files");
         for (guint i = 0; i < job->file_count; i++) {
             if (!items[i].has_output) continue;
-            if (g_rename(items[i].stage_file, items[i].source) != 0) {
+            if (!exchange_files(&items[i], FALSE)) {
                 g_string_append_printf(log, "  Error     : Replacement failed for %s: %s\n",
                                        items[i].source, g_strerror(errno));
                 failed = TRUE;
                 break;
             }
-            items[i].committed = TRUE;
+        }
+    }
+
+    // An editor may still have the old inode open while later files are processed.
+    for (guint i = 0; !failed && i < job->file_count; i++) {
+        if (items[i].committed && (!same_source_file(items[i].stage_file, &items[i].before) ||
+                                   !same_source_file(items[i].source, &items[i].staged))) {
+            g_string_append_printf(log, "  Error     : File changed during replacement: %s\n", items[i].source);
+            failed = TRUE;
         }
     }
 
     if (failed) {
         gboolean rollback_ok = TRUE;
         for (gint i = (gint)job->file_count - 1; i >= 0; i--) {
-            if (items[i].committed && items[i].backup_file) {
-                if (g_rename(items[i].backup_file, items[i].source) == 0) {
-                    items[i].backup_created = FALSE;
-                } else {
-                    rollback_ok = FALSE;
-                    g_string_append_printf(log, "  ALERT     : Original backup remains at %s\n", items[i].backup_file);
-                }
+            if (items[i].committed && !exchange_files(&items[i], TRUE)) {
+                rollback_ok = FALSE;
+                g_string_append_printf(log, "  ALERT     : Check %s and recovery files in %s (backup %s)\n",
+                                       items[i].source, items[i].stage_dir, items[i].backup_file);
             }
         }
-        if (rollback_ok) g_string_append(log, "  Safety    : Rollback complete. No original files were modified.");
+        if (rollback_ok) g_string_append(log, "  Safety    : No replacements remain.\n");
         result->success = FALSE;
+        cleanup_replace_items(items, job->file_count, !rollback_ok, log);
         result->text = g_string_free(log, FALSE);
-        cleanup_replace_items(items, job->file_count, !rollback_ok);
         return result;
     }
 
-    for (guint i = 0; i < job->file_count; i++) {
-        if (items[i].backup_file) g_unlink(items[i].backup_file);
-    }
     g_string_append_printf(log, "──────────────────────────────────────\n"
                                 "  Result    : %u replaced · %u unchanged",
                            staged, skipped);
     result->success = TRUE;
+    cleanup_replace_items(items, job->file_count, FALSE, log);
     result->text = g_string_free(log, FALSE);
-    cleanup_replace_items(items, job->file_count, FALSE);
     return result;
 }
 

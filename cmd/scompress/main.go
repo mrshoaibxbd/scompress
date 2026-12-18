@@ -21,7 +21,7 @@ import (
 )
 
 const (
-	version           = "2.4.2"
+	version           = "2.4.3"
 	minQuality        = 20
 	maxQuality        = 95
 	maxResizeAttempts = 32
@@ -206,6 +206,7 @@ func makeJSONFileResult(input string, stats fileStats, status, message string) j
 func parseArgs(args []string) (options, error) {
 	out := options{quality: maxQuality, metadata: metadataPrivacy}
 	var targetKB int64
+	var literal bool
 	metadataFlagSeen := false
 
 	for i := 0; i < len(args); i++ {
@@ -216,6 +217,8 @@ func parseArgs(args []string) (options, error) {
 			os.Exit(0)
 		case arg == "-v" || arg == "--version":
 			out.showVersion = true
+		case arg == "--literal":
+			literal = true
 		case arg == "--dry-run":
 			out.dryRun = true
 		case arg == "--json":
@@ -370,7 +373,7 @@ func parseArgs(args []string) (options, error) {
 	}
 	out.targetBytes = targetKB * 1000 // Decimal KB keeps output below strict upload limits.
 	var err error
-	out.inputs, out.sourceRoots, err = expandInputs(out.inputs, out.recursive, out.outputDir)
+	out.inputs, out.sourceRoots, err = expandInputs(out.inputs, out.recursive, out.outputDir, literal)
 	if err != nil {
 		return out, err
 	}
@@ -437,17 +440,25 @@ func allDigits(s string) bool {
 	return true
 }
 
-func expandInputs(inputs []string, recursive bool, outputDir string) ([]string, map[string]string, error) {
+func expandInputs(inputs []string, recursive bool, outputDir string, literal bool) ([]string, map[string]string, error) {
 	var expanded []string
 	roots := make(map[string]string)
 	seen := make(map[string]bool)
 	for _, input := range inputs {
-		matches, err := filepath.Glob(input)
-		if err != nil {
-			return nil, nil, err
-		}
-		if len(matches) == 0 {
-			matches = []string{input}
+		matches := []string{input}
+		// Only expand a pattern if there is no literal entry (including symlinks).
+		if !literal {
+			if _, err := os.Lstat(input); errors.Is(err, os.ErrNotExist) {
+				patterns, err := filepath.Glob(input)
+				if err != nil {
+					return nil, nil, err
+				}
+				if len(patterns) > 0 {
+					matches = patterns
+				}
+			} else if err != nil {
+				return nil, nil, err
+			}
 		}
 		for _, match := range matches {
 			clean := filepath.Clean(match)
@@ -547,6 +558,7 @@ Supported formats: JPEG, PNG, GIF (including animation), and static WebP.
 Options:
   --500                 Maximum output size in KB (short syntax)
   --target 500          Same as --500
+  --literal             Disable wildcard expansion for all input paths
   --quality 85          Preferred maximum quality (20–95); lower if needed
   --no-resize           Never reduce image dimensions
   --max-width 1920      Limit output width (never upscales)
@@ -793,7 +805,7 @@ func loadImage(path string) (*source, error) {
 		return nil, err
 	}
 	if format == "gif" {
-		g, err := gif.DecodeAll(f)
+		g, err := decodeBoundedGIF(f)
 		if err != nil {
 			return nil, fmt.Errorf("cannot decode GIF: %w", err)
 		}
@@ -1168,9 +1180,7 @@ func writeAtomic(path string, data []byte) error {
 	if err := tmp.Sync(); err != nil {
 		return err
 	}
-	if err := tmp.Chmod(0o644); err != nil {
-		return err
-	}
+	// Keep CreateTemp's owner-only mode, including any stricter umask.
 	if err := tmp.Close(); err != nil {
 		return err
 	}
