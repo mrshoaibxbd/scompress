@@ -149,3 +149,11 @@ From the extracted release directory:
 ```
 
 The uninstaller removes scompress binaries and per-user desktop integration files. It leaves system packages and personal files untouched.
+
+## File safety and GIF limits
+
+The CLI prefers an existing filename over a wildcard pattern. Use `--literal` and quote the path to prevent wildcard expansion even if the file disappears. The GUI uses literal paths automatically. New copies have owner-only permissions (0600 or stricter).
+
+GIF inputs being decoded are limited to 64 MiB, 512 frames and 33,554,432 pixels summed across frame rectangles. These limits also apply to first-frame conversions.
+
+In-place replacement requires hard links and Linux atomic file exchange. Keep a separate backup. Avoid editing files during compression. If recovery is needed, the log identifies a private `.scompress-stage-*` directory beside the source. Preserve its contents, including the hidden `.original` recovery link, and compare all versions before restoring one. A hard link shares edits to the original inode.

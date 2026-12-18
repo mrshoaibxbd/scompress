@@ -52,7 +52,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          awk -v heading="[$(cat VERSION)]" '
+            /^## / { if (found) exit; found = ($2 == heading); next }
+            found { print }
+          ' CHANGELOG.md > release/notes.md
+          test -s release/notes.md
           gh release create "${GITHUB_REF_NAME}" \
             release/*.zip release/*.tar.gz release/SHA256SUMS.txt \
             --title "scompress ${GITHUB_REF_NAME}" \
-            --generate-notes
+            --verify-tag --notes-file release/notes.md

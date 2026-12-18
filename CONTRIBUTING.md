@@ -30,7 +30,10 @@ The test and quality checks are:
 CGO_ENABLED=1 go test ./cmd/scompress
 CGO_ENABLED=1 go vet ./cmd/scompress
 gofmt -l cmd/scompress
-bash -n build.sh build-and-install.sh install.sh uninstall.sh
+CGO_ENABLED=1 go test -race ./cmd/scompress
+make check-shell
+./build.sh
+make test-replacement
 ```
 
 The GUI can be run from the build output with:

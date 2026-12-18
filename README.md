@@ -28,7 +28,7 @@
 
 ## Download a ready-to-install package
 
-Prebuilt Linux x86-64 packages are published on the [GitHub Releases page](https://github.com/mrshoaibxbd/scompress/releases/latest). Download `scompress-2.4.2-linux-amd64.zip` for the easiest installation. It includes the CLI, GTK desktop application, file-manager integration, `install.sh`, `uninstall.sh`, and a dedicated end-user guide.
+Prebuilt Linux x86-64 packages are published on the [GitHub Releases page](https://github.com/mrshoaibxbd/scompress/releases/latest). Download `scompress-2.4.3-linux-amd64.zip` for the easiest installation. It includes the CLI, GTK desktop application, file-manager integration, `install.sh`, `uninstall.sh`, and a dedicated end-user guide.
 
 The command-line executable is statically linked and does not need Go, Python, or ImageMagick at runtime. The graphical application requires a host GTK 4 runtime (GTK 4.10 or newer) and the normal desktop display libraries. On Ubuntu/Debian, install the GTK runtime with:
 
@@ -208,6 +208,14 @@ Replacement is disabled by default. When enabled, the GUI:
 5. Attempts to roll back already committed replacements if a later replacement fails.
 
 This is a safety measure, not a substitute for a backup. Filesystems or hardware failures can still prevent rollback; the result log reports recovery paths when backups must be retained.
+
+## File safety and GIF limits
+
+The CLI prefers an existing filename over a wildcard pattern. Use `--literal` and quote the path to prevent wildcard expansion even if the file disappears. The GUI uses literal paths automatically. New copies have owner-only permissions (0600 or stricter).
+
+GIF inputs being decoded are limited to 64 MiB, 512 frames and 33,554,432 pixels summed across frame rectangles. These limits also apply to first-frame conversions.
+
+In-place replacement requires hard links and Linux atomic file exchange. Keep a separate backup. Avoid editing files during compression. If recovery is needed, the log identifies a private `.scompress-stage-*` directory beside the source. Preserve its contents, including the hidden `.original` recovery link, and compare all versions before restoring one. A hard link shares edits to the original inode.
 
 ## Supported formats and limitations
 

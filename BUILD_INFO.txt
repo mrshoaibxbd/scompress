@@ -1,4 +1,4 @@
-scompress 2.4.2 source release
+scompress 2.4.3 source release
 Target: Linux x86-64
 Compression engine: Go with libwebp statically linked into the CLI
 Desktop interface: C + GTK 4, dynamically linked to the host GTK 4 runtime

@@ -2,6 +2,18 @@
 
 All notable changes to scompress are documented here.
 
+## [2.4.3] - 2026-12-18
+
+### File safety and privacy
+
+- Fixed a wrong-file selection bug for names containing brackets, asterisks or question marks. The GUI always passes literal paths. The CLI prefers existing paths and supports `--literal`.
+- New compressed copies are private to the owner by default.
+- In-place replacement now checks both sides of an atomic exchange, detects concurrent edits and keeps recovery files when rollback cannot complete safely. Hidden images are handled correctly. This mode requires filesystem support for hard links and atomic exchange.
+- GIF decoding now checks the 64 MiB input, 512 frame and 33,554,432 cumulative frame pixel limits before allocating frame buffers.
+- Added regression tests for file selection, permissions, GIF limits, replacement and rollback. CI checks every shell script individually.
+
+Download the Linux x86-64 ZIP or TAR.GZ and verify it with `SHA256SUMS.txt`. The GUI requires GTK 4.10 or newer. Update the CLI and GUI together.
+
 ## [2.4.2] - 2026-11-15
 
 ### Final engineering and release polish
