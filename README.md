@@ -4,20 +4,22 @@
 
 ## App Interface
 
-![scompress desktop application](docs/images/scompress-main.png)
+![scompress desktop application](docs/images/desktop-2.5.png)
 
 > **scompress by Shoaib** — compress images on your own machine. Your files are not uploaded to a third-party service.
 
-## Compress Successful!
+## Activity monitor
 
-![scompress desktop application](docs/images/complete-modal.png)
+![scompress desktop application](docs/images/queue-2.5.png)
 
 ## Highlights
 
 - **Target-size compression:** aim for a strict maximum size such as `--500` (500,000 bytes).
 - **Common image formats:** JPEG, PNG, GIF (including animation), and static WebP.
 - **Format conversion:** convert supported images to WebP, JPEG, PNG, or GIF.
-- **Batch processing:** process multiple files or recursively process a directory tree.
+- **Batch processing** supports folders, bounded parallel workers, cancellation and retry.
+- **Compare copies** side by side with synchronized zoom and see individual and total savings.
+- **Profiles** include maximum quality, balanced, smallest size, lossless and custom settings.
 - **Native desktop interface:** C + GTK 4, using the display backend provided by your Linux desktop (Wayland or X11/XWayland).
 - **File-manager actions:** GNOME Files (Nautilus) Scripts and KDE Dolphin service menu.
 - **Privacy controls:** remove identifying metadata by default, preserve supported metadata when explicitly requested, or remove all metadata.
@@ -28,7 +30,7 @@
 
 ## Download a ready-to-install package
 
-Prebuilt Linux x86-64 packages are published on the [GitHub Releases page](https://github.com/mrshoaibxbd/scompress/releases/latest). Download `scompress-2.4.3-linux-amd64.zip` for the easiest installation. It includes the CLI, GTK desktop application, file-manager integration, `install.sh`, `uninstall.sh`, and a dedicated end-user guide.
+Prebuilt Linux x86-64 packages are published on the [GitHub Releases page](https://github.com/mrshoaibxbd/scompress/releases/latest). Download `scompress-2.5.0-linux-amd64.zip` for the easiest installation. It includes the CLI, GTK desktop application, file-manager integration, `install.sh`, `uninstall.sh`, and a dedicated end-user guide.
 
 The command-line executable is statically linked and does not need Go, Python, or ImageMagick at runtime. The graphical application requires a host GTK 4 runtime (GTK 4.10 or newer) and the normal desktop display libraries. On Ubuntu/Debian, install the GTK runtime with:
 
@@ -172,6 +174,14 @@ scompress --help
 | `--max-height 1080` | Maximum output height |
 | `--format webp` | Convert to `webp`, `jpeg`, `png`, or `gif` |
 | `--output DIR` | Write outputs to a selected directory |
+| `--preset NAME` | Choose custom, maximum, balanced, smallest or lossless |
+| `--percent 75` | Set scale from 1 to 100 percent |
+| `--jobs 2` | Limit the automatic worker count to 1–4 |
+| `--folder` | Process direct children of a folder |
+| `--flat` | Flatten the output directory layout |
+| `--literal` | Disable CLI wildcard expansion |
+| `--` | Treat all remaining arguments as literal paths |
+| `--retain LIST` | Comma-separated metadata allowlist |
 | `--recursive` | Recursively scan input directories |
 | `--no-metadata` | Remove all supported metadata |
 | `--keep-metadata` | Preserve supported metadata where available (JPEG/PNG only) |
@@ -179,6 +189,47 @@ scompress --help
 | `--dry-run` | Show what would be written without creating output files |
 | `--json` | Emit a machine-readable JSON report |
 | `--version` | Print the version |
+
+## Compression profiles and resizing
+
+The size target is always a ceiling in decimal KB. Profiles set the starting quality and can reduce it or shrink dimensions to meet the ceiling. The default custom profile preserves the original CLI behavior.
+
+| Profile | Effect |
+|---|---|
+| `custom` | Use the quality slider or `--quality` (20–95, default 95). |
+| `maximum` | Start at 95. Permit the largest palette for PNG and GIF. |
+| `balanced` | Start at 85. |
+| `smallest` | Start at 60. This favors smaller outputs without promising a global minimum. |
+| `lossless` | Encode as PNG or static WebP without resizing or a lossy fallback. Raise the ceiling if the result cannot fit. |
+
+JPEG and ordinary WebP use lossy quality settings. PNG tries lossless encoding before reducing colors. GIF uses a shared palette with binary transparency. Quality controls palette size for PNG and GIF. Lossless refers to decoded pixels, not byte-for-byte file or metadata preservation. WebP is 8-bit and may discard invisible RGB values under fully transparent pixels. Use PNG for 16-bit lossless output.
+
+Use **Dimension → Custom** to limit width or height. Leave one field at zero to constrain only the other. **Advanced Options → Scale** applies a percentage. Aspect ratio is preserved and no enlargement is allowed. The tightest requested bound wins. The target may require a further reduction unless resizing is disabled.
+
+## Queue, folders and comparison
+
+Drop images or folders onto the queue. Select **Include subfolders** for recursive traversal. A custom output directory mirrors the input tree unless flattening is selected. Generated names, staging directories, symlink entries and the nested output directory are skipped during traversal. Explicit symbolic link inputs and output directory links are refused. An inaccessible folder can stop enumeration, so check permissions before retrying. Select at most 512 items in the GUI, expanding to at most 4,096 files.
+
+The monitor shows pending, processing, compressed, skipped, failed and cancelled states. Search the file selector to cancel one file or compare a completed copy. **Cancel all** stops work cooperatively at safe boundaries. A codec call already running may finish first. Existing completed copies remain. **Retry failed** returns failed files to the workspace for review as individual files. Recheck output placement before starting a new run. Each run has its own totals. Skipped, failed and cancelled inputs count as unchanged where their size is known. Savings compare file sizes. Keeping originals uses additional space.
+
+**Compare** loads the original and saved copy on demand, with synchronized zoom and scrolling. The longest preview side is limited to 960 pixels. GIF previews show the first frame. Very large previews can be refused. In-place replacement requires individual files, stages them serially and permits whole-job cancellation with rollback. Comparison and individual cancellation are for normal copies only.
+
+## Metadata, preferences and offline processing
+
+Default processing removes identifying metadata and retains supported JPEG and PNG color information. Under-target files can be skipped unchanged. To scrub them explicitly use `--no-metadata` or opt in to just `--retain=icc`. JPEG can selectively retain `icc`, `exif`, `iptc`, `xmp` and `comments`. PNG selective retention supports `icc` and `exif`. Omit EXIF to drop camera and GPS records together. IPTC, XMP and comments may independently contain locations or identities. Use a minimal allowlist. JPEG orientation is applied before resizing and normalized in retained EXIF. Retained metadata is capped at 8 MiB. Conversions, GIF and WebP do not transfer source metadata. Selective retention across formats is refused.
+
+The desktop saves the profile, format, target, quality and folder layout options in `$XDG_CONFIG_HOME/scompress/settings.ini` (normally `~/.config/scompress/settings.ini`) when a job starts. Image paths, output paths, replacement permission and metadata opt-ins are never stored. **Reset settings** removes the saved settings. Uninstalling leaves preferences intact. Files are processed locally without accounts, analytics or network services.
+
+## Additional CLI examples
+
+```bash
+scompress --500 --preset balanced --percent 75 --format webp -- 'photo[1].png'
+scompress --2000 --preset lossless --format png image.png
+scompress photos --folder --flat --output optimized --500 --jobs 2
+scompress photos --recursive --output optimized --500 --retain icc --json
+```
+
+Use `--jobs 1` for a quieter, sequential run. The default uses up to four workers, constrained by CPU availability and estimated memory cost. The `--json` summary includes `cancelled` and `duration_ms`. Exit codes are 0 for success, 1 for file failures, 2 for argument or report errors, and 130 for cooperative cancellation. Send SIGINT or SIGTERM to cancel active compression. Quote paths and put leading-dash names after `--`.
 
 ## Desktop interface
 
@@ -226,7 +277,11 @@ In-place replacement requires hard links and Linux atomic file exchange. Keep a 
 | GIF | Yes | Yes | Animated GIF input/output is supported |
 | WebP | Yes | Yes | Static WebP only |
 | Animated WebP | No | No | Not currently supported |
-| AVIF | No | No | Not currently supported |
+| AVIF | No | No | Deferred to keep the standalone package small |
+
+Normal outputs require Linux procfs and either no-replace rename or hard links. The destination is never overwritten as a fallback. Static WebP inputs are capped at 128 MiB. The 100-megapixel ceiling is an upper bound. The memory check can reject smaller images under pressure.
+
+See [benchmarks and compatibility notes](docs/VALIDATION.md) for measured tradeoffs and the AVIF dependency review.
 
 Other limitations:
 

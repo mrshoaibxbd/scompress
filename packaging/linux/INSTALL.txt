@@ -1,8 +1,8 @@
-scompress 2.4.3 — Linux x86-64 installation
+scompress 2.5.0 — Linux x86-64 installation
 ============================================
 
 1. Extract the complete release ZIP.
-2. Open a terminal in the extracted scompress-2.4.3-linux-amd64 folder.
+2. Open a terminal in the extracted scompress-2.5.0-linux-amd64 folder.
 3. Run:
 
    chmod +x install.sh uninstall.sh

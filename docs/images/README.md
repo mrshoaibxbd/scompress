@@ -1,11 +1,5 @@
 # Screenshots
 
-Add the final application screenshot here as:
+`desktop-2.5.png` and `queue-2.5.png` are GTK snapshots of the application windows under Xvfb using a disposable example file. Capture these windows with the actual build. Keep personal filenames and images out of the examples.
 
-```text
-scompress-main.png
-```
-
-Recommended: capture the entire GTK window at native scale with a representative image selected and the important settings visible. Avoid showing personal filenames, home-directory details, or images that contain private information.
-
-After adding the file, uncomment the screenshot Markdown line near the top of the root `README.md`.
+The older `scompress-main.png` and `complete-modal.png` are stable inputs for tests and comparative benchmarks.

@@ -34,6 +34,7 @@ CGO_ENABLED=1 go test -race ./cmd/scompress
 make check-shell
 ./build.sh
 make test-replacement
+make test-gui
 ```
 
 The GUI can be run from the build output with:
@@ -57,3 +58,7 @@ The GUI can be run from the build output with:
 - Format Go code with `gofmt`.
 - Use clear C naming and check GTK/GLib API compatibility against the documented minimum GTK version.
 - Keep shell scripts compatible with Bash and quote paths that may contain spaces.
+
+The GTK smoke test opens temporary windows and uses disposable images. For a headless test install Xvfb, xauth and dbus-run-session in the test environment and run `GTK_A11Y=none GDK_BACKEND=x11 xvfb-run -a dbus-run-session -- make test-gui`. These are test tools only. CI uses Go 1.27.x. Packaging also requires zip, unzip and tar. Keep the CLI and GUI from the same build because the internal monitor and thumbnail protocols can change.
+
+See [the benchmark procedure](docs/VALIDATION.md) for reproducible comparisons.

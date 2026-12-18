@@ -2,6 +2,25 @@
 
 All notable changes to scompress are documented here.
 
+## [2.5.0] - 2026-12-19
+
+### Faster offline compression
+
+- Added bounded parallel processing, histogram reuse, adaptive palettes and direct WebP decoding into Go memory. JPEG and WebP try maximum requested quality first for generous targets.
+- In a local 12-image PNG-to-WebP dry run, median elapsed time fell from 2.53 seconds to 0.10 seconds. Four workers used more CPU at once and about 1.2 MiB more peak memory. Results vary by machine and image. Use `--jobs 1` for sequential processing.
+
+### Desktop and CLI
+
+- Added compression profiles, lossless PNG and static WebP output, percentage resizing, folder selection, optional recursion and flat output.
+- Search the queue, cancel work, retry failed copies and compare results with synchronized zoom. The summary includes file counts, elapsed time and size changes.
+- Added selective metadata retention, bounded metadata reads and private XDG settings without image paths. Normal saves use atomic no-replace publication and reject symbolic link destinations.
+
+### Installation and limits
+
+Download the Linux x86-64 ZIP or TAR.GZ and check it against `SHA256SUMS.txt`. Extract the archive and run `./install.sh` as your normal user to install or upgrade both binaries together. The desktop requires GTK 4.10 or newer. The CLI is standalone.
+
+Lossless output fails if the target is too small. GIF comparison shows the first frame. Replacement is restricted to individual files and supports whole-job cancellation. Animated WebP and AVIF remain unsupported. See the [validation and benchmark report](https://github.com/mrshoaibxbd/scompress/blob/v2.5.0/docs/VALIDATION.md).
+
 ## [2.4.3] - 2026-12-18
 
 ### File safety and privacy

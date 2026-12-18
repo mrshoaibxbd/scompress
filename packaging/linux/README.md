@@ -1,4 +1,4 @@
-# scompress 2.4.3 — Linux x86-64
+# scompress 2.5.0 — Linux x86-64
 
 **A local-first image compressor with a standalone command-line tool and a native GTK 4 desktop app.**
 
@@ -6,8 +6,8 @@
 
 ## Install
 
-1. Extract this ZIP archive.
-2. Open a terminal in the extracted `scompress-2.4.3-linux-amd64` folder.
+1. Extract the ZIP or TAR.GZ archive. To upgrade, close the old application and install the new CLI and GUI together.
+2. Open a terminal in the extracted `scompress-2.5.0-linux-amd64` folder.
 3. Make the scripts executable and install:
 
    ```bash

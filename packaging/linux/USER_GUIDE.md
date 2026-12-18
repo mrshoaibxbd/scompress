@@ -157,3 +157,44 @@ The CLI prefers an existing filename over a wildcard pattern. Use `--literal` an
 GIF inputs being decoded are limited to 64 MiB, 512 frames and 33,554,432 pixels summed across frame rectangles. These limits also apply to first-frame conversions.
 
 In-place replacement requires hard links and Linux atomic file exchange. Keep a separate backup. Avoid editing files during compression. If recovery is needed, the log identifies a private `.scompress-stage-*` directory beside the source. Preserve its contents, including the hidden `.original` recovery link, and compare all versions before restoring one. A hard link shares edits to the original inode.
+
+## Compression profiles and resizing
+
+The size target is always a ceiling in decimal KB. Profiles set the starting quality and can reduce it or shrink dimensions to meet the ceiling. The default custom profile preserves the original CLI behavior.
+
+| Profile | Effect |
+|---|---|
+| `custom` | Use the quality slider or `--quality` (20–95, default 95). |
+| `maximum` | Start at 95. Permit the largest palette for PNG and GIF. |
+| `balanced` | Start at 85. |
+| `smallest` | Start at 60. This favors smaller outputs without promising a global minimum. |
+| `lossless` | Encode as PNG or static WebP without resizing or a lossy fallback. Raise the ceiling if the result cannot fit. |
+
+JPEG and ordinary WebP use lossy quality settings. PNG tries lossless encoding before reducing colors. GIF uses a shared palette with binary transparency. Quality controls palette size for PNG and GIF. Lossless refers to decoded pixels, not byte-for-byte file or metadata preservation. WebP is 8-bit and may discard invisible RGB values under fully transparent pixels. Use PNG for 16-bit lossless output.
+
+Use **Dimension → Custom** to limit width or height. Leave one field at zero to constrain only the other. **Advanced Options → Scale** applies a percentage. Aspect ratio is preserved and no enlargement is allowed. The tightest requested bound wins. The target may require a further reduction unless resizing is disabled.
+
+## Queue, folders and comparison
+
+Drop images or folders onto the queue. Select **Include subfolders** for recursive traversal. A custom output directory mirrors the input tree unless flattening is selected. Generated names, staging directories, symlink entries and the nested output directory are skipped during traversal. Explicit symbolic link inputs and output directory links are refused. An inaccessible folder can stop enumeration, so check permissions before retrying. Select at most 512 items in the GUI, expanding to at most 4,096 files.
+
+The monitor shows pending, processing, compressed, skipped, failed and cancelled states. Search the file selector to cancel one file or compare a completed copy. **Cancel all** stops work cooperatively at safe boundaries. A codec call already running may finish first. Existing completed copies remain. **Retry failed** returns failed files to the workspace for review as individual files. Recheck output placement before starting a new run. Each run has its own totals. Skipped, failed and cancelled inputs count as unchanged where their size is known. Savings compare file sizes. Keeping originals uses additional space.
+
+**Compare** loads the original and saved copy on demand, with synchronized zoom and scrolling. The longest preview side is limited to 960 pixels. GIF previews show the first frame. Very large previews can be refused. In-place replacement requires individual files, stages them serially and permits whole-job cancellation with rollback. Comparison and individual cancellation are for normal copies only.
+
+## Metadata, preferences and offline processing
+
+Default processing removes identifying metadata and retains supported JPEG and PNG color information. Under-target files can be skipped unchanged. To scrub them explicitly use `--no-metadata` or opt in to just `--retain=icc`. JPEG can selectively retain `icc`, `exif`, `iptc`, `xmp` and `comments`. PNG selective retention supports `icc` and `exif`. Omit EXIF to drop camera and GPS records together. IPTC, XMP and comments may independently contain locations or identities. Use a minimal allowlist. JPEG orientation is applied before resizing and normalized in retained EXIF. Retained metadata is capped at 8 MiB. Conversions, GIF and WebP do not transfer source metadata. Selective retention across formats is refused.
+
+The desktop saves the profile, format, target, quality and folder layout options in `$XDG_CONFIG_HOME/scompress/settings.ini` (normally `~/.config/scompress/settings.ini`) when a job starts. Image paths, output paths, replacement permission and metadata opt-ins are never stored. **Reset settings** removes the saved settings. Uninstalling leaves preferences intact. Files are processed locally without accounts, analytics or network services.
+
+## Additional CLI examples
+
+```bash
+scompress --500 --preset balanced --percent 75 --format webp -- 'photo[1].png'
+scompress --2000 --preset lossless --format png image.png
+scompress photos --folder --flat --output optimized --500 --jobs 2
+scompress photos --recursive --output optimized --500 --retain icc --json
+```
+
+Use `--jobs 1` for a quieter, sequential run. The default uses up to four workers, constrained by CPU availability and estimated memory cost. The `--json` summary includes `cancelled` and `duration_ms`. Exit codes are 0 for success, 1 for file failures, 2 for argument or report errors, and 130 for cooperative cancellation. Send SIGINT or SIGTERM to cancel active compression. Quote paths and put leading-dash names after `--`.

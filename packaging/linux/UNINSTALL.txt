@@ -13,3 +13,5 @@ source images, compressed images, or other personal files.
 
 If you deleted the extracted release directory, download and extract
 the same release package again, then run uninstall.sh from that folder.
+
+To remove saved preferences, use Reset settings before uninstalling.

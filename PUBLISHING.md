@@ -91,7 +91,7 @@ Confirm that no private files, credentials, personal images, generated binaries,
 Commit and connect the empty GitHub repository:
 
 ```bash
-git commit -m "Initial scompress 2.4.3 release"
+git commit -m "Initial scompress 2.5.0 release"
 git remote add origin "https://github.com/${GITHUB_USER}/scompress.git"
 git remote -v
 git push -u origin main
@@ -119,19 +119,19 @@ git push
 
 Open the repository's **Actions** tab. The CI workflow runs Go tests, race tests, vet, formatting checks, the GTK build, and an installation smoke test on Ubuntu 24.04. Wait for the `CI` workflow on `main` to pass before publishing the first release.
 
-## 7. Publish v2.4.3
+## 7. Publish v2.5.0
 
-Confirm `VERSION`, `CITATION.cff`, the CLI version, and the GUI version all say `2.4.3`. Then create and push the release tag:
+Confirm `VERSION`, `CITATION.cff`, the CLI version, and the GUI version all say `2.5.0`. Then create and push the release tag:
 
 ```bash
-git tag -a v2.4.3 -m "scompress 2.4.3"
-git push origin v2.4.3
+git tag -a v2.5.0 -m "scompress 2.5.0"
+git push origin v2.5.0
 ```
 
 The release workflow builds the binaries on Ubuntu 24.04 and publishes these assets automatically:
 
-- `scompress-2.4.3-linux-amd64.zip` — ready-to-install package with CLI, GUI, installer, uninstaller, README, user guide, license, and third-party notices.
-- `scompress-2.4.3-linux-amd64.tar.gz` — the same ready-to-install package in TAR.GZ format.
+- `scompress-2.5.0-linux-amd64.zip` — ready-to-install package with CLI, GUI, installer, uninstaller, README, user guide, license, and third-party notices.
+- `scompress-2.5.0-linux-amd64.tar.gz` — the same ready-to-install package in TAR.GZ format.
 - `SHA256SUMS.txt` — checksums for the ready-to-install ZIP and TAR.GZ.
 
 GitHub automatically provides its standard source ZIP and TAR.GZ for the tag, so the release does not upload a duplicate source archive.
